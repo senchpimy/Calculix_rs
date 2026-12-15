@@ -2419,20 +2419,26 @@ pub(crate) fn element_results_for(
     dofmap: &DofMap,
     u: &[f64],
 ) -> Result<Vec<ccx_model::ElementResult>, SolveError> {
-    let mut out = Vec::new();
+    let tables = ccx_model::ModelIndex::build(model);
+    let mut out = Vec::with_capacity(model.elements.len());
+    let mut dofs = Vec::new();
+    let mut local: Vec<f64> = Vec::new();
     for (index, elem) in model.elements.iter().enumerate() {
         let n = elements::element_dofs_per_node(model, elem);
         if n == 0 {
             continue;
         }
-        let Some(dofs) = dofmap.element_dofs(&elem.nodes, n) else {
+        if !dofmap.element_dofs_into(&elem.nodes, n, &mut dofs) {
+            continue;
+        }
+        let Some(section_index) = tables.section_of(index) else {
             continue;
         };
-        let local: Vec<f64> = dofs
-            .iter()
-            .map(|&d| u.get(d).copied().unwrap_or(0.0))
-            .collect();
-        if let Ok(integration_points) = element_results(model, index, &local) {
+        local.clear();
+        local.extend(dofs.iter().map(|&d| u.get(d).copied().unwrap_or(0.0)));
+        if let Ok(integration_points) =
+            elements::element_results_with_section(model, index, section_index, &local)
+        {
             out.push(ccx_model::ElementResult {
                 element: index,
                 integration_points,

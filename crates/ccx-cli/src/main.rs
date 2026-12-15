@@ -940,20 +940,8 @@ fn run(args: &Args) -> Result<()> {
     // the expanded mesh and the deck does not ask for `OUTPUT=2D`, hand the
     // expanded model/results to the writer instead of the owner-copied source
     // values.  Remeshing/restart keep the recovered source path.
-    let composite_shell_frd = model.elements.iter().any(|element| {
-        model
-            .section_of(
-                model
-                    .elements
-                    .iter()
-                    .position(|candidate| candidate.id == element.id)
-                    .unwrap_or(0),
-            )
-            .is_some_and(|section| match &model.sections[section] {
-                ccx_model::Section::Shell { layers, .. } => layers.len() > 1,
-                _ => false,
-            })
-    });
+    let model_index = model.index();
+    let composite_shell_frd = model_index.has_composite_shell();
     let expanded_frd = if rounds == 0 {
         initial_expanded.as_ref().and_then(|expanded| {
             // `*NODE FILE,OUTPUT=3D` membranes already carry the exact 3-D
@@ -1323,19 +1311,13 @@ fn contact_spring_energies(
         let Some(behavior) = interaction.surface_behavior.as_ref() else {
             continue;
         };
+        let tables = model.index();
         let young = model
             .elements
             .iter()
-            .find_map(|element| {
-                let section = model.section_of(
-                    model
-                        .elements
-                        .iter()
-                        .position(|e| std::ptr::eq(e, element))?,
-                )?;
-                let material = model
-                    .materials
-                    .get(model.sections.get(section)?.material())?;
+            .enumerate()
+            .find_map(|(index, _)| {
+                let material = model.materials.get(tables.material_of(index)?)?;
                 material.elastic.as_ref().map(|elastic| elastic.young)
             })
             .unwrap_or(1.0);

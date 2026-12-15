@@ -39,7 +39,7 @@
 
 use std::collections::BTreeSet;
 
-use ccx_model::{BeamShape, ElementFamily, ElementType, Model, Section};
+use ccx_model::{BeamShape, ElementFamily, ElementType, Model, ModelIndex, Section};
 
 /// One node of the output mesh.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,8 +166,6 @@ pub fn three_dimensional_output(model: &Model) -> bool {
 
 /// Build the `.frd` mesh for `model`.
 pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
-    let mut elements = Vec::new();
-    let mut used: BTreeSet<i32> = BTreeSet::new();
     // Nodes pulled into the output mesh only through an `*EQUATION` tied to
     // a network `D` element (`artery3/4` node 14, `artery5` node 12) are
     // network nodes (`inum < 0`) in `src/resultsprint.f` / `src/frd.c`.
@@ -207,12 +205,9 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
                 break;
             }
         }
-        for index in network_nodes {
-            if let Some(node) = model.nodes.get(index) {
-                used.insert(node.id);
-            }
-        }
     }
+    let network_used: Vec<usize> = network_nodes.into_iter().collect();
+
     // A model without elements has no `inum` information; keep every node so
     // that a mesh-only write still lists the nodes (defensive, not reachable
     // from a valid CalculiX deck).
@@ -229,62 +224,89 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
             .collect();
         return OutputMesh {
             nodes,
-            elements,
+            elements: Vec::new(),
             ..OutputMesh::default()
         };
     }
 
+    let tables = ModelIndex::build(model);
+    let material_names = output_material_names(model);
+
     if !three_d {
         let mut element_slot = vec![None; model.elements.len()];
+        let mut groups: Vec<Vec<GroupRef>> = Vec::with_capacity(model.elements.len());
+        let mut elements = Vec::with_capacity(model.elements.len());
+        let mut used = UsedNodes::new(model.nodes.len(), 0);
+        for &node in &network_used {
+            used.mark_source(node);
+        }
         for (index, element) in model.elements.iter().enumerate() {
+            let mut group = Vec::new();
             if let Some((code, local)) = point_element(&element.etype) {
-                let nodes: Vec<i32> = local
-                    .iter()
-                    .filter_map(|&j| element.nodes.get(j))
-                    .filter_map(|&n| model.nodes.get(n).map(|node| node.id))
-                    .collect();
-                used.extend(nodes.iter().copied());
+                let mut nodes = Vec::with_capacity(local.len());
+                for &j in local {
+                    if let Some(&n) = element.nodes.get(j)
+                        && let Some(node) = model.nodes.get(n)
+                    {
+                        nodes.push(node.id);
+                        used.mark_source(n);
+                    }
+                }
+                for &id in &nodes {
+                    group.push(GroupRef {
+                        base: id,
+                        count: 1,
+                    });
+                }
                 element_slot[index] = Some(elements.len());
                 elements.push(OutElement {
                     id: element.id,
                     code,
                     nodes,
-                    material: material_number(model, index),
+                    material: material_number(model, index, &tables, &material_names),
                     source: index,
                 });
-                continue;
-            }
-            if is_unstored_point(&element.etype) {
+            } else if is_unstored_point(&element.etype) {
                 for &n in &element.nodes {
-                    if let Some(node) = model.nodes.get(n) {
-                        used.insert(node.id);
+                    if n < model.nodes.len() {
+                        used.mark_source(n);
                     }
                 }
-                continue;
+            } else if let Some((code, local)) = compact_element(&element.etype, &element.nodes) {
+                let mut nodes = Vec::with_capacity(local.len());
+                for &j in local {
+                    if let Some(&n) = element.nodes.get(j)
+                        && let Some(node) = model.nodes.get(n)
+                    {
+                        nodes.push(node.id);
+                        used.mark_source(n);
+                    }
+                }
+                group.reserve(element.nodes.len());
+                for &n in &element.nodes {
+                    if let Some(node) = model.nodes.get(n) {
+                        group.push(GroupRef {
+                            base: node.id,
+                            count: 1,
+                        });
+                    }
+                }
+                element_slot[index] = Some(elements.len());
+                elements.push(OutElement {
+                    id: element.id,
+                    code,
+                    nodes,
+                    material: material_number(model, index, &tables, &material_names),
+                    source: index,
+                });
             }
-            let Some((code, local)) = compact_element(&element.etype, &element.nodes) else {
-                continue;
-            };
-            let nodes: Vec<i32> = local
-                .iter()
-                .filter_map(|&j| element.nodes.get(j))
-                .filter_map(|&n| model.nodes.get(n).map(|node| node.id))
-                .collect();
-            used.extend(nodes.iter().copied());
-            element_slot[index] = Some(elements.len());
-            elements.push(OutElement {
-                id: element.id,
-                code,
-                nodes,
-                material: material_number(model, index),
-                source: index,
-            });
+            groups.push(group);
         }
         let mut nodes: Vec<OutNode> = model
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| used.contains(&node.id))
+            .filter(|(owner, _)| used.source[*owner])
             .map(|(owner, node)| OutNode {
                 id: node.id,
                 x: node.x,
@@ -302,24 +324,6 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
         for (index, element) in elements.iter().enumerate() {
             element_slot[element.source] = Some(index);
         }
-        let groups = model
-            .elements
-            .iter()
-            .map(|element| {
-                if compact_element(&element.etype, &element.nodes).is_none() {
-                    return Vec::new();
-                }
-                element
-                    .nodes
-                    .iter()
-                    .filter_map(|&n| model.nodes.get(n))
-                    .map(|node| GroupRef {
-                        base: node.id,
-                        count: 1,
-                    })
-                    .collect()
-            })
-            .collect();
         return OutputMesh {
             nodes,
             elements,
@@ -328,9 +332,31 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
         };
     }
 
-    let expansion = Expansion::build(model);
-    let mut element_slot = vec![None; model.elements.len()];
-    let mut groups: Vec<Vec<GroupRef>> = vec![Vec::new(); model.elements.len()];
+    // Pure solid/point models do not need the 1-D/2-D expansion bookkeeping
+    // at all: skip `Expansion::build` (which would otherwise allocate groups,
+    // per-node sections and incidence lists for every solid element).
+    let has_expansion = model
+        .elements
+        .iter()
+        .any(|element| element_kind(&element.etype).is_some());
+    let expansion = has_expansion.then(|| Expansion::build(model, &tables));
+    let first_generated_id = expansion
+        .as_ref()
+        .map_or(model.nodes.len() as i32 + 1, |exp| exp.first_generated_id);
+    let mut used = UsedNodes::new(
+        model.nodes.len(),
+        expansion
+            .as_ref()
+            .map_or(0, |exp| exp.generated.len()),
+    );
+    for &node in &network_used {
+        used.mark_source(node);
+    }
+
+    let element_count = model.elements.len();
+    let mut elements = Vec::with_capacity(element_count);
+    let mut element_slot = vec![None; element_count];
+    let mut groups: Vec<Vec<GroupRef>> = Vec::with_capacity(element_count);
     // `src/frd.c`: composite shell layers are appended after the largest
     // element id (`nemax++` for every layer).
     let mut composite_next = model
@@ -342,12 +368,14 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
         + 1;
 
     for (index, element) in model.elements.iter().enumerate() {
+        let mut group = Vec::new();
         match element_kind(&element.etype) {
             Some(kind) => {
+                let expansion = expansion.as_ref().expect("1-D/2-D element has expansion");
                 let layers = if kind.is_beam() {
                     0
                 } else {
-                    composite_shell_layers(model, index)
+                    composite_shell_layers(&tables, model, index)
                 };
                 if layers > 1 {
                     element_slot[index] = Some(elements.len());
@@ -358,53 +386,55 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
                             kind,
                             3 * (layer as i32 + 1),
                         );
-                        used.extend(nodes.iter().copied());
+                        used.mark_generated_ids(&nodes, first_generated_id);
                         elements.push(OutElement {
                             id: composite_next,
                             code: kind.code(),
                             nodes,
-                            material: layer_material_number(model, index, layer),
+                            material: layer_material_number(
+                                model,
+                                index,
+                                layer,
+                                &tables,
+                                &material_names,
+                            ),
                             source: index,
                         });
                         composite_next += 1;
                     }
-                    groups[index] = (0..element.nodes.len())
-                        .map(|local| GroupRef {
+                    group.reserve(element.nodes.len());
+                    for local in 0..element.nodes.len() {
+                        group.push(GroupRef {
                             base: expansion.base_of(index, local) + 3,
                             count: 3 * layers,
-                        })
-                        .collect();
+                        });
+                    }
                 } else {
                     let nodes = expansion.connectivity(model, index, kind);
-                    used.extend(nodes.iter().copied());
+                    used.mark_generated_ids(&nodes, first_generated_id);
                     element_slot[index] = Some(elements.len());
-                    groups[index] = (0..element.nodes.len())
-                        .map(|local| {
-                            let base = expansion.base_of(index, local);
-                            if kind.is_beam() {
-                                // An 8-node beam brick uses the first four generated
-                                // nodes of each source node; a 20-node beam also
-                                // uses the four midside nodes of the two end
-                                // groups (the middle group only contributes its
-                                // first four).
-                                match kind {
-                                    ExpandedKind::Beam8 { .. } => GroupRef { base, count: 4 },
-                                    ExpandedKind::Beam20 { .. } if local == 1 => {
-                                        GroupRef { base, count: 4 }
-                                    }
-                                    ExpandedKind::Beam20 { .. } => GroupRef { base, count: 8 },
-                                    _ => GroupRef { base, count: 3 },
+                    group.reserve(element.nodes.len());
+                    for local in 0..element.nodes.len() {
+                        let base = expansion.base_of(index, local);
+                        let reference = if kind.is_beam() {
+                            match kind {
+                                ExpandedKind::Beam8 { .. } => GroupRef { base, count: 4 },
+                                ExpandedKind::Beam20 { .. } if local == 1 => {
+                                    GroupRef { base, count: 4 }
                                 }
-                            } else {
-                                GroupRef { base, count: 3 }
+                                ExpandedKind::Beam20 { .. } => GroupRef { base, count: 8 },
+                                _ => GroupRef { base, count: 3 },
                             }
-                        })
-                        .collect();
+                        } else {
+                            GroupRef { base, count: 3 }
+                        };
+                        group.push(reference);
+                    }
                     elements.push(OutElement {
                         id: element.id,
                         code: kind.code(),
                         nodes,
-                        material: material_number(model, index),
+                        material: material_number(model, index, &tables, &material_names),
                         source: index,
                     });
                 }
@@ -416,110 +446,122 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
                 // elements, but their nodes still belong to the output mesh
                 // (`co` is written for every node with `inum != 0`).
                 if let Some((code, local)) = point_element(&element.etype) {
-                    let nodes: Vec<i32> = local
-                        .iter()
-                        .filter_map(|&j| element.nodes.get(j))
-                        .filter_map(|&n| model.nodes.get(n).map(|node| node.id))
-                        .collect();
-                    used.extend(nodes.iter().copied());
+                    let mut nodes = Vec::with_capacity(local.len());
+                    for &j in local {
+                        if let Some(&n) = element.nodes.get(j)
+                            && let Some(node) = model.nodes.get(n)
+                        {
+                            nodes.push(node.id);
+                            used.mark_source(n);
+                        }
+                    }
                     element_slot[index] = Some(elements.len());
-                    groups[index] = nodes
-                        .iter()
-                        .map(|&id| GroupRef { base: id, count: 1 })
-                        .collect();
+                    group.reserve(nodes.len());
+                    for &id in &nodes {
+                        group.push(GroupRef {
+                            base: id,
+                            count: 1,
+                        });
+                    }
                     elements.push(OutElement {
                         id: element.id,
                         code,
                         nodes,
-                        material: material_number(model, index),
+                        material: material_number(model, index, &tables, &material_names),
                         source: index,
                     });
-                    continue;
-                }
-                if is_unstored_point(&element.etype) {
+                } else if is_unstored_point(&element.etype) {
                     for &n in &element.nodes {
-                        if let Some(node) = model.nodes.get(n) {
-                            used.insert(node.id);
+                        if n < model.nodes.len() {
+                            used.mark_source(n);
                         }
                     }
-                    continue;
-                }
-                // Network `D` elements stay one-dimensional even in 3-D
-                // output mode: `src/frd.c` writes them as type 11/12 records
-                // (the three-dimensional channel section goes to the
-                // separate `.net.frd` of `src/frdnet.f`).
-                let network = element.etype == ElementType::D;
-                let (code, nodes) = if network {
-                    let Some((code, local)) = compact_element(&element.etype, &element.nodes)
-                    else {
-                        continue;
-                    };
-                    let nodes = local
-                        .iter()
-                        .filter_map(|&j| element.nodes.get(j))
-                        .filter_map(|&n| model.nodes.get(n).map(|node| node.id))
-                        .collect::<Vec<_>>();
-                    (code, nodes)
                 } else {
-                    let Some(code) = solid_code(&element.etype) else {
-                        continue;
+                    // Network `D` elements stay one-dimensional even in 3-D
+                    // output mode: `src/frd.c` writes them as type 11/12 records
+                    // (the three-dimensional channel section goes to the
+                    // separate `.net.frd` of `src/frdnet.f`).
+                    let network = element.etype == ElementType::D;
+                    let (code, nodes) = if network {
+                        let Some((code, local)) =
+                            compact_element(&element.etype, &element.nodes)
+                        else {
+                            groups.push(group);
+                            continue;
+                        };
+                        let mut nodes = Vec::with_capacity(local.len());
+                        for &j in local {
+                            if let Some(&n) = element.nodes.get(j)
+                                && let Some(node) = model.nodes.get(n)
+                            {
+                                nodes.push(node.id);
+                                used.mark_source(n);
+                            }
+                        }
+                        (code, nodes)
+                    } else {
+                        let Some(code) = solid_code(&element.etype) else {
+                            groups.push(group);
+                            continue;
+                        };
+                        let mut nodes = Vec::with_capacity(element.nodes.len());
+                        for &n in &element.nodes {
+                            if let Some(node) = model.nodes.get(n) {
+                                nodes.push(node.id);
+                                used.mark_source(n);
+                            }
+                        }
+                        (code, reorder_solid(&element.etype, nodes))
                     };
-                    let nodes: Vec<i32> = element
-                        .nodes
-                        .iter()
-                        .filter_map(|&n| model.nodes.get(n).map(|node| node.id))
-                        .collect();
-                    (code, reorder_solid(&element.etype, nodes))
-                };
-                used.extend(nodes.iter().copied());
-                element_slot[index] = Some(elements.len());
-                groups[index] = element
-                    .nodes
-                    .iter()
-                    .map(|&n| match model.nodes.get(n) {
-                        Some(node) => GroupRef {
-                            base: node.id,
-                            count: 1,
-                        },
-                        None => GroupRef { base: 0, count: 0 },
-                    })
-                    .collect();
-                elements.push(OutElement {
-                    id: element.id,
-                    code,
-                    nodes,
-                    material: material_number(model, index),
-                    source: index,
+                    element_slot[index] = Some(elements.len());
+                    group.reserve(element.nodes.len());
+                    for &n in &element.nodes {
+                        group.push(match model.nodes.get(n) {
+                            Some(node) => GroupRef {
+                                base: node.id,
+                                count: 1,
+                            },
+                            None => GroupRef { base: 0, count: 0 },
+                        });
+                    }
+                    elements.push(OutElement {
+                        id: element.id,
+                        code,
+                        nodes,
+                        material: material_number(model, index, &tables, &material_names),
+                        source: index,
+                    });
+                }
+            }
+        }
+        groups.push(group);
+    }
+
+    let mut nodes: Vec<OutNode> = Vec::with_capacity(
+        used.source.iter().filter(|&&flag| flag).count()
+            + used.generated.iter().filter(|&&flag| flag).count(),
+    );
+    if let Some(expansion) = &expansion {
+        for (offset, &flag) in used.generated.iter().enumerate() {
+            if flag {
+                let node = &expansion.generated[offset];
+                nodes.push(OutNode {
+                    id: expansion.first_generated_id + offset as i32,
+                    x: node.x,
+                    owner: node.owner,
                 });
             }
         }
     }
-
-    let mut nodes: Vec<OutNode> = expansion
-        .generated
-        .iter()
-        .enumerate()
-        .filter_map(|(offset, node)| {
-            let id = expansion.first_generated_id + offset as i32;
-            used.contains(&id).then_some(OutNode {
-                id,
-                x: node.x,
-                owner: node.owner,
-            })
-        })
-        .collect();
-    nodes.extend(
-        model
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| used.contains(&node.id))
-            .map(|(owner, node)| OutNode {
+    for (owner, (node, &flag)) in model.nodes.iter().zip(&used.source).enumerate() {
+        if flag {
+            nodes.push(OutNode {
                 id: node.id,
                 x: node.x,
                 owner,
-            }),
-    );
+            });
+        }
+    }
     nodes.sort_by_key(|node| node.id);
     // CalculiX stores element `i` at index `i` (`ipkon`), so the `.frd` lists
     // the elements in ascending id order even when the deck defines them out
@@ -537,6 +579,39 @@ pub fn build_output_mesh(model: &Model, three_d: bool) -> OutputMesh {
         elements,
         groups,
         element_slot,
+    }
+}
+
+/// Compact id-based "used node" bitset: source nodes are tracked by model
+/// index and generated nodes by their offset from `first_generated_id`.
+struct UsedNodes {
+    source: Vec<bool>,
+    generated: Vec<bool>,
+}
+
+impl UsedNodes {
+    fn new(source_len: usize, generated_len: usize) -> Self {
+        Self {
+            source: vec![false; source_len],
+            generated: vec![false; generated_len],
+        }
+    }
+
+    fn mark_source(&mut self, node: usize) {
+        if let Some(slot) = self.source.get_mut(node) {
+            *slot = true;
+        }
+    }
+
+    fn mark_generated_ids(&mut self, ids: &[i32], first_generated_id: i32) {
+        for &id in ids {
+            let offset = i64::from(id) - i64::from(first_generated_id);
+            if offset >= 0
+                && let Some(slot) = self.generated.get_mut(offset as usize)
+            {
+                *slot = true;
+            }
+        }
     }
 }
 
@@ -605,29 +680,31 @@ pub fn element_kind(etype: &ElementType) -> Option<ExpandedKind> {
     })
 }
 
-/// CGX midside-node ordering of the 15/20-node bricks (`src/frd.c`).
-fn reorder_solid(etype: &ElementType, kon: Vec<i32>) -> Vec<i32> {
+/// CGX midside-node ordering of the 15/20-node bricks (`src/frd.c`),
+/// applied in place (no second connectivity allocation).
+fn reorder_solid(etype: &ElementType, mut kon: Vec<i32>) -> Vec<i32> {
     match etype {
         ElementType::C3D15 if kon.len() >= 15 => {
-            let mut out = Vec::with_capacity(15);
-            out.extend_from_slice(&kon[0..9]);
-            out.push(kon[12]);
-            out.extend_from_slice(&kon[13..15]);
-            out.extend_from_slice(&kon[9..12]);
-            out
+            let mut src = [0i32; 15];
+            src.copy_from_slice(&kon[..15]);
+            kon[..9].copy_from_slice(&src[0..9]);
+            kon[9] = src[12];
+            kon[10..12].copy_from_slice(&src[13..15]);
+            kon[12..15].copy_from_slice(&src[9..12]);
         }
         ElementType::C3D20 | ElementType::C3D20R if kon.len() >= 20 => {
-            let mut out = Vec::with_capacity(20);
-            out.extend_from_slice(&kon[0..10]);
-            out.push(kon[10]);
-            out.push(kon[11]);
-            out.extend_from_slice(&kon[16..19]);
-            out.push(kon[19]);
-            out.extend_from_slice(&kon[12..16]);
-            out
+            let mut src = [0i32; 20];
+            src.copy_from_slice(&kon[..20]);
+            kon[..10].copy_from_slice(&src[0..10]);
+            kon[10] = src[10];
+            kon[11] = src[11];
+            kon[12..15].copy_from_slice(&src[16..19]);
+            kon[15] = src[19];
+            kon[16..20].copy_from_slice(&src[12..16]);
         }
-        _ => kon,
+        _ => {}
     }
+    kon
 }
 
 /// FRD type code of a solid element (`src/frd.c`, 3-D branch).
@@ -647,53 +724,77 @@ fn solid_code(etype: &ElementType) -> Option<u8> {
     })
 }
 
-/// Compact (`OUTPUT=2D`) type code and local connectivity order.
-fn compact_element(etype: &ElementType, nodes: &[usize]) -> Option<(u8, Vec<usize>)> {
+const IDENTITY_2: [usize; 2] = [0, 1];
+const IDENTITY_3: [usize; 3] = [0, 1, 2];
+const IDENTITY_4: [usize; 4] = [0, 1, 2, 3];
+const IDENTITY_6: [usize; 6] = [0, 1, 2, 3, 4, 5];
+const IDENTITY_8: [usize; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+const IDENTITY_10: [usize; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+const IDENTITY_15: [usize; 15] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+const IDENTITY_20: [usize; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+];
+const REVERSED_3: [usize; 3] = [0, 2, 1];
+const NETWORK_TWO_FIRST: [usize; 2] = [1, 2];
+const NETWORK_TWO_LAST: [usize; 2] = [0, 1];
+
+/// Compact (`OUTPUT=2D`) type code and local connectivity order.  The order is
+/// a static table so the writer does not allocate a temporary `Vec` per
+/// element.
+fn compact_element(etype: &ElementType, nodes: &[usize]) -> Option<(u8, &'static [usize])> {
     use ElementType::*;
-    let all = |n: usize| (0..n.min(nodes.len())).collect::<Vec<_>>();
     Some(match *etype {
-        C3D8 | C3D8R | C3D8I => (1, all(8)),
-        C3D6 => (2, all(6)),
-        C3D4 => (3, all(4)),
-        C3D20 | C3D20R => (4, all(20)),
-        C3D15 => (5, all(15)),
-        C3D10 => (6, all(10)),
+        C3D8 | C3D8R | C3D8I => (1, &IDENTITY_8),
+        C3D6 => (2, &IDENTITY_6),
+        C3D4 => (3, &IDENTITY_4),
+        C3D20 | C3D20R => (4, &IDENTITY_20),
+        C3D15 => (5, &IDENTITY_15),
+        C3D10 => (6, &IDENTITY_10),
         // `src/frd.c`: two-node beams keep their order, three-node beams are
         // written as `kon[indexe+20]`, `kon[indexe+22]`, `kon[indexe+21]`.
-        T2D2 | T3D2 | B21 | B31 | B31R => (11, all(2)),
-        B22 | B32 | B32R | T3D3 => (12, vec![0, 2, 1]),
+        T2D2 | T3D2 | B21 | B31 | B31R => (11, &IDENTITY_2),
+        B22 | B32 | B32R | T3D3 => (12, &REVERSED_3),
         // `src/frd.c`: a network element with a zero connectivity entry is
         // written as its two real corner nodes; a genuine three-node network
         // element is written as `kon[0], kon[2], kon[1]`.
         D => {
             if nodes.first() == Some(&ccx_model::MISSING_NODE) {
-                (11, vec![1, 2])
+                (11, &NETWORK_TWO_FIRST)
             } else if nodes.get(2) == Some(&ccx_model::MISSING_NODE) {
-                (11, vec![0, 1])
+                (11, &NETWORK_TWO_LAST)
             } else {
-                (12, vec![0, 2, 1])
+                (12, &REVERSED_3)
             }
         }
-        CPS3 | CPE3 | CAX3 | S3 | M3D3 | M2D3 => (7, all(3)),
-        CPS6 | CPE6 | CAX6 | S6 | M3D6 => (8, all(6)),
-        CPS4 | CPS4R | CPE4 | CPE4R | CAX4 | CAX4R | S4 | S4R | M3D4 | M3D4R | M2D4 => (9, all(4)),
-        CPS8 | CPS8R | CPE8 | CPE8R | CAX8 | CAX8R | S8 | S8R | M3D8 | M3D8R => (10, all(8)),
+        CPS3 | CPE3 | CAX3 | S3 | M3D3 | M2D3 => (7, &IDENTITY_3),
+        CPS6 | CPE6 | CAX6 | S6 | M3D6 => (8, &IDENTITY_6),
+        CPS4 | CPS4R | CPE4 | CPE4R | CAX4 | CAX4R | S4 | S4R | M3D4 | M3D4R | M2D4 => {
+            (9, &IDENTITY_4)
+        }
+        CPS8 | CPS8R | CPE8 | CPE8R | CAX8 | CAX8R | S8 | S8R | M3D8 | M3D8R => {
+            (10, &IDENTITY_8)
+        }
         // CFD bricks keep their connectivity (no CGX reordering; there are
         // no midside nodes in the `F3D*` family).
-        F3D8 | F3D8R => (1, all(8)),
-        F3D6 => (2, all(6)),
-        F3D4 => (3, all(4)),
+        F3D8 | F3D8R => (1, &IDENTITY_8),
+        F3D6 => (2, &IDENTITY_6),
+        F3D4 => (3, &IDENTITY_4),
         SPRING1 | SPRING2 | SPRINGA | MASS | DASHPOTA | GAPUNI | DCOUP3D | Unsupported(_) => {
             return None;
         }
     })
 }
 
-fn material_number(model: &Model, element: usize) -> usize {
-    if let Some(index) = point_material_index(model, element) {
+fn material_number(
+    model: &Model,
+    element: usize,
+    index: &ModelIndex,
+    names: &[String],
+) -> usize {
+    if let Some(index) = point_material_index(model, element, names) {
         return index;
     }
-    model
+    index
         .material_of(element)
         .map(|material| material + 1)
         .unwrap_or(0)
@@ -701,11 +802,8 @@ fn material_number(model: &Model, element: usize) -> usize {
 
 /// Number of composite shell layers of an element (`0` when it is not a
 /// composite shell).
-fn composite_shell_layers(model: &Model, element: usize) -> usize {
-    let Some(section) = model
-        .section_of(element)
-        .map(|index| &model.sections[index])
-    else {
+fn composite_shell_layers(index: &ModelIndex, model: &Model, element: usize) -> usize {
+    let Some(section) = index.section(model, element) else {
         return 0;
     };
     match section {
@@ -716,18 +814,21 @@ fn composite_shell_layers(model: &Model, element: usize) -> usize {
 
 /// 1-based material number of one composite layer (`frd.c` writes
 /// `ielmat[i*mi(3)+k]`).
-fn layer_material_number(model: &Model, element: usize, layer: usize) -> usize {
-    let Some(section) = model
-        .section_of(element)
-        .map(|index| &model.sections[index])
-    else {
+fn layer_material_number(
+    model: &Model,
+    element: usize,
+    layer: usize,
+    index: &ModelIndex,
+    names: &[String],
+) -> usize {
+    let Some(section) = index.section(model, element) else {
         return 0;
     };
     match section {
         Section::Shell { layers, .. } => {
             layers.get(layer).map(|data| data.material + 1).unwrap_or(0)
         }
-        _ => material_number(model, element),
+        _ => material_number(model, element, index, names),
     }
 }
 
@@ -779,10 +880,9 @@ pub(crate) fn output_material_names(model: &Model) -> Vec<String> {
 }
 
 /// 1-based material number of a point element, or `None` for other families.
-fn point_material_index(model: &Model, element: usize) -> Option<usize> {
+fn point_material_index(model: &Model, element: usize, names: &[String]) -> Option<usize> {
     let etype = &model.elements.get(element)?.etype;
     let name = point_material_name(etype)?;
-    let names = output_material_names(model);
     names
         .iter()
         .position(|existing| existing == name)
@@ -791,10 +891,10 @@ fn point_material_index(model: &Model, element: usize) -> Option<usize> {
 
 /// Two-node point element stored by `src/frd.c`: FRD type code and local
 /// connectivity.  `SPRING1`, `MASS` and `DCOUP3D` are skipped there.
-fn point_element(etype: &ElementType) -> Option<(u8, Vec<usize>)> {
+fn point_element(etype: &ElementType) -> Option<(u8, &'static [usize])> {
     use ElementType::*;
     match etype {
-        SPRING2 | SPRINGA | DASHPOTA | GAPUNI => Some((11, vec![0, 1])),
+        SPRING2 | SPRINGA | DASHPOTA | GAPUNI => Some((11, &IDENTITY_2)),
         _ => None,
     }
 }
@@ -826,7 +926,8 @@ struct NodeSection {
     /// Through-thickness total (plane/shell/membrane); equals
     /// `thickness[0]` for beams and trusses and the fixed 2° sector for CAX.
     total: f64,
-    /// Composite shell layers (empty otherwise).
+    /// Composite shell layers (empty for single-layer sections, avoiding one
+    /// heap allocation per element node).
     layers: Vec<LayerData>,
 }
 
@@ -842,18 +943,27 @@ impl Default for NodeSection {
     }
 }
 
+static DEFAULT_NODE_SECTION: NodeSection = NodeSection {
+    thickness: [1.0, 1.0],
+    offset: [0.0, 0.0],
+    section_char: b' ',
+    total: 1.0,
+    layers: Vec::new(),
+};
+
 fn node_section(
     model: &Model,
+    index: &ModelIndex,
     element: usize,
     etype: &ElementType,
     node: usize,
     has_cax: bool,
 ) -> NodeSection {
     let family = etype.family();
-    let Some(section) = model.section_of(element).map(|s| &model.sections[s]) else {
+    let Some(section) = index.section(model, element) else {
         return NodeSection::default();
     };
-    let nodal = model.nodal_thickness_of(node);
+    let nodal = index.nodal_thickness_of(node);
     match section {
         Section::Solid { thickness, .. } => {
             if matches!(family, ElementFamily::Axisymmetric) {
@@ -866,7 +976,7 @@ fn node_section(
                     offset: [0.0, 0.0],
                     section_char: b'A',
                     total: angle,
-                    layers: vec![LayerData { thickness: angle }],
+                    layers: Vec::new(),
                 };
             }
             if matches!(family, ElementFamily::Truss) {
@@ -879,7 +989,7 @@ fn node_section(
                     offset: [0.0, 0.0],
                     section_char: b'R',
                     total: side,
-                    layers: vec![LayerData { thickness: side }],
+                    layers: Vec::new(),
                 };
             }
             let mut value = match thickness {
@@ -906,7 +1016,7 @@ fn node_section(
                 offset: [0.0, 0.0],
                 section_char: b' ',
                 total: value,
-                layers: vec![LayerData { thickness: value }],
+                layers: Vec::new(),
             }
         }
         Section::Beam {
@@ -952,20 +1062,20 @@ fn node_section(
                         .collect(),
                 };
             }
-            let value = shell_thickness(model, node, section);
+            let value = shell_thickness(model, index, node, section);
             NodeSection {
                 thickness: [value, value],
                 offset: [*offset, 0.0],
                 section_char: b'L',
                 total: value,
-                layers: vec![LayerData { thickness: value }],
+                layers: Vec::new(),
             }
         }
         _ => NodeSection::default(),
     }
 }
 
-fn shell_thickness(model: &Model, node: usize, section: &Section) -> f64 {
+fn shell_thickness(model: &Model, index: &ModelIndex, node: usize, section: &Section) -> f64 {
     let (thickness, nodal_thickness, layers) = match section {
         Section::Shell {
             thickness,
@@ -981,8 +1091,9 @@ fn shell_thickness(model: &Model, node: usize, section: &Section) -> f64 {
         } => (*thickness, *nodal_thickness, layers),
         _ => return 1.0,
     };
+    let _ = model;
     if (nodal_thickness || thickness < 0.0)
-        && let Some(nodal) = model.nodal_thickness_of(node)
+        && let Some(nodal) = index.nodal_thickness_of(node)
         && nodal[0] > 0.0
     {
         return nodal[0];
@@ -1017,27 +1128,24 @@ struct Group {
 struct Expansion {
     first_generated_id: i32,
     generated: Vec<GeneratedNode>,
-    /// `groups[element][local]` = group index.
+    /// `groups[element][local]` = group index (empty for non-expanded
+    /// elements).
     groups: Vec<Vec<Option<usize>>>,
     all_groups: Vec<Group>,
     kinds: Vec<Option<ExpandedKind>>,
+    /// Per-element, per-node section data, only for 1-D/2-D elements.
     sections: Vec<Vec<NodeSection>>,
-    /// Copy of the source connectivity (0-based model node indices).
-    element_nodes: Vec<Vec<usize>>,
     /// Maximum number of composite shell layers (`mi(3)` of `gen3delem.f`).
     composite_layers: usize,
 }
 
 impl Expansion {
-    fn build(model: &Model) -> Self {
+    fn build(model: &Model, model_index: &ModelIndex) -> Self {
         let n = model.nodes.len();
         // `elements.f` sets `iaxial=180` as soon as any CAX element appears;
         // `solidsections.f` then divides the plane-stress/strain thickness by
         // the same 180.
-        let has_cax = model
-            .elements
-            .iter()
-            .any(|element| matches!(element.etype.family(), ElementFamily::Axisymmetric));
+        let has_cax = model_index.has_axisymmetric();
         // `mi(3)`: the largest composite shell/membrane layer count.
         let composite_layers = model
             .sections
@@ -1051,70 +1159,110 @@ impl Expansion {
             .max()
             .unwrap_or(1)
             .max(1);
+        let kinds: Vec<Option<ExpandedKind>> = model
+            .elements
+            .iter()
+            .map(|e| element_kind(&e.etype))
+            .collect();
+        let element_count = model.elements.len();
+        let mut groups = Vec::with_capacity(element_count);
+        let mut sections = Vec::with_capacity(element_count);
+        for (index, element) in model.elements.iter().enumerate() {
+            if kinds[index].is_some() {
+                groups.push(vec![None; element.nodes.len()]);
+                let mut node_sections = Vec::with_capacity(element.nodes.len());
+                for &node in &element.nodes {
+                    node_sections.push(node_section(
+                        model,
+                        model_index,
+                        index,
+                        &element.etype,
+                        node,
+                        has_cax,
+                    ));
+                }
+                sections.push(node_sections);
+            } else {
+                groups.push(Vec::new());
+                sections.push(Vec::new());
+            }
+        }
+        let has_beam = kinds
+            .iter()
+            .any(|kind| kind.is_some_and(ExpandedKind::is_beam));
+        let generated_capacity = n.saturating_mul(if has_beam { 8 } else { 3 });
         let mut expansion = Expansion {
             first_generated_id: n as i32 + 1,
-            generated: Vec::new(),
-            groups: model
-                .elements
-                .iter()
-                .map(|element| vec![None; element.nodes.len()])
-                .collect(),
-            all_groups: Vec::new(),
-            kinds: model
-                .elements
-                .iter()
-                .map(|e| element_kind(&e.etype))
-                .collect(),
-            sections: model
-                .elements
-                .iter()
-                .enumerate()
-                .map(|(index, element)| {
-                    element
-                        .nodes
-                        .iter()
-                        .map(|&node| node_section(model, index, &element.etype, node, has_cax))
-                        .collect()
-                })
-                .collect(),
-            element_nodes: model
-                .elements
-                .iter()
-                .map(|element| element.nodes.clone())
-                .collect(),
+            generated: Vec::with_capacity(generated_capacity),
+            groups,
+            all_groups: Vec::with_capacity(n),
+            kinds,
+            sections,
             composite_layers,
         };
 
         // `iponoel2d`: incident 1-D/2-D elements per node, decreasing element
-        // order (the linked list of `src/gen3delem.f` is prepended).
-        let mut incident: Vec<Vec<usize>> = vec![Vec::new(); n];
+        // order (the linked list of `src/gen3delem.f` is prepended).  Store
+        // the incidence in one CSR-style allocation instead of one `Vec` per
+        // node; the entries are filled in increasing element order and read
+        // in reverse, which reproduces the prepended list exactly.
+        let mut counts = vec![0usize; n];
         for (index, element) in model.elements.iter().enumerate() {
-            if element_kind(&element.etype).is_none() {
+            if expansion.kinds[index].is_none() {
                 continue;
             }
             for &node in &element.nodes {
-                if let Some(list) = incident.get_mut(node) {
-                    list.push(index);
+                if let Some(count) = counts.get_mut(node) {
+                    *count += 1;
                 }
             }
         }
-        for list in &mut incident {
-            list.reverse();
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut total = 0usize;
+        offsets.push(0);
+        for &count in &counts {
+            total += count;
+            offsets.push(total);
+        }
+        let mut cursor = offsets[..n].to_vec();
+        let mut incident = vec![(0usize, 0usize); total];
+        for (index, element) in model.elements.iter().enumerate() {
+            if expansion.kinds[index].is_none() {
+                continue;
+            }
+            for (local, &node) in element.nodes.iter().enumerate() {
+                if node < n {
+                    let slot = cursor[node];
+                    incident[slot] = (index, local);
+                    cursor[node] = slot + 1;
+                }
+            }
         }
 
         let mut next_id = expansion.first_generated_id;
-        for (node, elements) in incident.iter().enumerate() {
-            if elements.is_empty() {
+        let mut shells: Vec<(usize, usize)> = Vec::new();
+        let mut beams: Vec<(usize, usize)> = Vec::new();
+        let mut normals: Vec<[f64; 3]> = Vec::new();
+        let mut tangents: Vec<[f64; 3]> = Vec::new();
+        let mut user_normal: Vec<bool> = Vec::new();
+        let mut pending: Vec<usize> = Vec::new();
+        let mut members: Vec<usize> = Vec::new();
+
+        for node in 0..n {
+            let start = offsets[node];
+            let end = offsets[node + 1];
+            if start == end {
                 continue;
             }
-            let mut shells: Vec<usize> = Vec::new();
-            let mut beams: Vec<usize> = Vec::new();
-            for &element in elements {
+            shells.clear();
+            beams.clear();
+            // Reverse iteration yields decreasing element order.
+            for &(element, local) in incident[start..end].iter().rev() {
                 let kind = expansion.kinds[element].expect("1d/2d element");
                 if kind.is_beam() {
-                    beams.push(element);
+                    beams.push((element, local));
                 } else {
-                    shells.push(element);
+                    shells.push((element, local));
                 }
             }
 
@@ -1125,9 +1273,9 @@ impl Expansion {
 
             // --- plane / shell / membrane normals --------------------------
             if !shells.is_empty() {
-                let mut normals = Vec::with_capacity(shells.len());
-                for &element in &shells {
-                    let local = local_of(model, element, node);
+                normals.clear();
+                normals.reserve(shells.len());
+                for &(element, local) in &shells {
                     normals.push(plane_normal(model, element, local));
                     if matches!(
                         model.elements[element].etype.family(),
@@ -1136,20 +1284,29 @@ impl Expansion {
                         nnor = nnor.max(1);
                     }
                 }
-                let mut pending: Vec<usize> = (0..shells.len()).collect();
+                pending.clear();
+                pending.extend(0..shells.len());
                 while !pending.is_empty() {
-                    let jact = *pending
-                        .iter()
-                        .min_by_key(|&&j| model.elements[shells[j]].id)
-                        .expect("non-empty");
+                    let mut jact = pending[0];
+                    for &j in &pending[1..] {
+                        if model.elements[shells[j].0].id
+                            < model.elements[shells[jact].0].id
+                        {
+                            jact = j;
+                        }
+                    }
                     let reference = normals[jact];
-                    let section = expansion.section(shells[jact], node);
-                    let mut members = Vec::new();
+                    let (section_element, section_local) = shells[jact];
+                    let section = expansion.section_ref(section_element, section_local);
+                    let section_thickness = section.thickness[0];
+                    let section_offset = section.offset[0];
+                    members.clear();
                     pending.retain(|&j| {
                         let dot = dot(normals[j], reference);
-                        let other = expansion.section(shells[j], node);
-                        let a = &model.elements[shells[j]].etype;
-                        let b = &model.elements[shells[jact]].etype;
+                        let (other_element, other_local) = shells[j];
+                        let other = expansion.section_ref(other_element, other_local);
+                        let a = &model.elements[shells[j].0].etype;
+                        let b = &model.elements[shells[jact].0].etype;
                         let same_kind = a.name().as_bytes().get(..3)
                             == b.name().as_bytes().get(..3)
                             || (matches!(a.family(), ElementFamily::Shell)
@@ -1158,8 +1315,8 @@ impl Expansion {
                         // incident M3D* element keeps its own 3-node group.
                         let merge = j == jact
                             || (dot > 0.939_693
-                                && (other.thickness[0] - section.thickness[0]).abs() < 1.0e-10
-                                && (other.offset[0] - section.offset[0]).abs() < 1.0e-10
+                                && (other.thickness[0] - section_thickness).abs() < 1.0e-10
+                                && (other.offset[0] - section_offset).abs() < 1.0e-10
                                 && !matches!(a.family(), ElementFamily::Membrane)
                                 && !matches!(b.family(), ElementFamily::Membrane)
                                 && same_kind);
@@ -1185,10 +1342,11 @@ impl Expansion {
                     }
                     let normal = normalize(mean).unwrap_or(reference);
                     let composite = members.iter().any(|&j| {
+                        let (element, _) = shells[j];
                         matches!(
-                            model.elements[shells[j]].etype.family(),
+                            model.elements[element].etype.family(),
                             ElementFamily::Shell
-                        ) && expansion.sections[shells[j]]
+                        ) && expansion.sections[element]
                             .iter()
                             .any(|section| section.layers.len() > 1)
                     });
@@ -1204,9 +1362,10 @@ impl Expansion {
                         composite,
                     });
                     for &j in &members {
-                        expansion.set_group(shells[j], node, index);
+                        let (element, local) = shells[j];
+                        expansion.set_group_local(element, local, index);
                     }
-                    dependent_nodes += match model.elements[shells[jact]].etype.family() {
+                    dependent_nodes += match model.elements[shells[jact].0].etype.family() {
                         ElementFamily::Shell => 3,
                         ElementFamily::Membrane => 0,
                         _ => 1,
@@ -1224,13 +1383,16 @@ impl Expansion {
 
             // --- beam / truss normals -------------------------------------
             if !beams.is_empty() {
-                let mut tangents = Vec::with_capacity(beams.len());
-                let mut normals = Vec::with_capacity(beams.len());
-                let mut user_normal = Vec::with_capacity(beams.len());
+                tangents.clear();
+                tangents.reserve(beams.len());
+                normals.clear();
+                normals.reserve(beams.len());
+                user_normal.clear();
+                user_normal.reserve(beams.len());
                 let mut any_beam = false;
-                for &element in &beams {
-                    let local = local_of(model, element, node);
-                    let (tangent, normal, fixed) = beam_normal(model, element, local);
+                for &(element, local) in &beams {
+                    let (tangent, normal, fixed) =
+                        beam_normal(model, model_index, element, local);
                     if matches!(model.elements[element].etype.family(), ElementFamily::Beam) {
                         any_beam = true;
                     }
@@ -1241,45 +1403,59 @@ impl Expansion {
                 if any_beam {
                     nnor = 2;
                 }
-                let mut pending: Vec<usize> = (0..beams.len()).collect();
+                pending.clear();
+                pending.extend(0..beams.len());
                 while !pending.is_empty() {
                     let jact = pending
                         .iter()
                         .copied()
                         .find(|&j| user_normal[j])
                         .unwrap_or_else(|| {
-                            *pending
-                                .iter()
-                                .min_by_key(|&&j| model.elements[beams[j]].id)
-                                .expect("non-empty")
+                            let mut best = pending[0];
+                            for &j in &pending[1..] {
+                                if model.elements[beams[j].0].id
+                                    < model.elements[beams[best].0].id
+                                {
+                                    best = j;
+                                }
+                            }
+                            best
                         });
                     let reference = normals[jact];
                     let reference_tangent = tangents[jact];
-                    let section = expansion.section(beams[jact], node);
+                    let (beam_element, beam_local) = beams[jact];
+                    let section = expansion.section_ref(beam_element, beam_local);
+                    let section_char = section.section_char;
+                    let section_thickness = section.thickness;
+                    let section_offset = section.offset;
                     let is_truss = matches!(
-                        model.elements[beams[jact]].etype.family(),
+                        model.elements[beam_element].etype.family(),
                         ElementFamily::Truss
                     );
                     let user = user_normal[jact];
-                    let mut members = Vec::new();
+                    members.clear();
                     pending.retain(|&j| {
                         let dot1 = dot(normals[j], reference);
                         let dot2 = dot(tangents[j], reference_tangent);
-                        let other = expansion.section(beams[j], node);
-                        let a = &model.elements[beams[j]].etype;
-                        let b = &model.elements[beams[jact]].etype;
+                        let (other_element, other_local) = beams[j];
+                        let other = expansion.section_ref(other_element, other_local);
+                        let a = &model.elements[beams[j].0].etype;
+                        let b = &model.elements[beams[jact].0].etype;
                         let both_beam = matches!(a.family(), ElementFamily::Beam)
                             && matches!(b.family(), ElementFamily::Beam);
                         let merge = j == jact
                             || (both_beam
                                 && dot1 > 0.939_693
                                 && dot2 > 0.939_693
-                                && other.section_char == section.section_char
-                                && (other.thickness[0] - section.thickness[0]).abs() < 1.0e-10
-                                && (other.thickness[1] - section.thickness[1]).abs() < 1.0e-10
-                                && (other.offset[0] - section.offset[0]).abs() < 1.0e-10
-                                && (other.offset[1] - section.offset[1]).abs() < 1.0e-10)
-                            || (user && user_normal[j] && dot1 > 0.999_962 && dot2 > 0.999_962);
+                                && other.section_char == section_char
+                                && (other.thickness[0] - section_thickness[0]).abs() < 1.0e-10
+                                && (other.thickness[1] - section_thickness[1]).abs() < 1.0e-10
+                                && (other.offset[0] - section_offset[0]).abs() < 1.0e-10
+                                && (other.offset[1] - section_offset[1]).abs() < 1.0e-10)
+                            || (user
+                                && user_normal[j]
+                                && dot1 > 0.999_962
+                                && dot2 > 0.999_962);
                         if merge {
                             members.push(j);
                             false
@@ -1317,7 +1493,8 @@ impl Expansion {
                         composite: false,
                     });
                     for &j in &members {
-                        expansion.set_group(beams[j], node, index);
+                        let (element, local) = beams[j];
+                        expansion.set_group_local(element, local, index);
                     }
                     if !is_truss {
                         dependent_nodes += 8;
@@ -1365,28 +1542,17 @@ impl Expansion {
         self.all_groups.len() - 1
     }
 
-    fn set_group(&mut self, element: usize, node: usize, group: usize) {
-        if let Some(local) = self.local_of(element, node)
-            && let Some(slot) = self.groups[element].get_mut(local)
-        {
+    fn set_group_local(&mut self, element: usize, local: usize, group: usize) {
+        if let Some(slot) = self.groups[element].get_mut(local) {
             *slot = Some(group);
         }
     }
 
-    fn local_of(&self, element: usize, node: usize) -> Option<usize> {
-        self.element_nodes
-            .get(element)?
-            .iter()
-            .position(|&n| n == node)
-    }
-
-    fn section(&self, element: usize, node: usize) -> NodeSection {
-        let local = self.local_of(element, node).unwrap_or(0);
+    fn section_ref(&self, element: usize, local: usize) -> &NodeSection {
         self.sections
             .get(element)
             .and_then(|list| list.get(local))
-            .cloned()
-            .unwrap_or_default()
+            .unwrap_or(&DEFAULT_NODE_SECTION)
     }
 
     fn fill_coordinates(&mut self, model: &Model) {
@@ -1398,7 +1564,7 @@ impl Expansion {
                 let Some(group_index) = self.groups[index].get(local).copied().flatten() else {
                     continue;
                 };
-                let section = self.sections[index][local].clone();
+                let section = &self.sections[index][local];
                 let base = self.all_groups[group_index].base;
                 let Ok(offset) = usize::try_from(base - self.first_generated_id) else {
                     continue;
@@ -1540,12 +1706,11 @@ impl Expansion {
     /// layer block) or of the single layer of a non-composite element.
     fn connectivity_layer(
         &self,
-        model: &Model,
+        _model: &Model,
         index: usize,
         kind: ExpandedKind,
         node_offset: i32,
     ) -> Vec<i32> {
-        let element = &model.elements[index];
         let base_of = |local: usize| self.base_of(index, local) + node_offset;
         if !kind.is_beam() {
             let nedge = kind.corners();
@@ -1555,7 +1720,7 @@ impl Expansion {
                 ExpandedKind::Wedge15 => 15,
                 _ => 20,
             };
-            let mut kon = vec![0i32; total];
+            let mut kon = [0i32; 20];
             for k in 0..nedge {
                 let base = base_of(k);
                 kon[k] = base;
@@ -1590,58 +1755,50 @@ impl Expansion {
                     out.extend_from_slice(&kon[12..16]);
                     out
                 }
-                _ => kon,
+                _ => kon[..total].to_vec(),
             }
         } else {
             let n1 = self.base_of(index, 0);
             let n2 = self.base_of(index, 1);
-            let mut kon = vec![n1, n2, n2 + 1, n1 + 1, n1 + 3, n2 + 3, n2 + 2, n1 + 2];
-            if matches!(kind, ExpandedKind::Beam20 { .. }) {
-                let n3 = self.base_of(index, 2);
-                // `gen3dfrom1d.f` lines 80-122: brick corners 2/3/6/7 use the
-                // **third** axial station (`nodeb(*,nope)`), not the middle
-                // one.  The old middle-station corners inflated the C3D20(R)
-                // volume of a B32/B32R by 16.7 %.
-                kon[1] = n3;
-                kon[2] = n3 + 1;
-                kon[5] = n3 + 3;
-                kon[6] = n3 + 2;
-                kon.extend_from_slice(&[
-                    n2,
-                    n3 + 4,
-                    n2 + 1,
-                    n1 + 4,
-                    n2 + 3,
-                    n3 + 6,
-                    n2 + 2,
-                    n1 + 6,
-                    n1 + 7,
-                    n3 + 7,
-                    n3 + 5,
-                    n1 + 5,
-                ]);
-                let mut out = Vec::with_capacity(20);
-                out.extend_from_slice(&kon[0..10]);
-                out.push(kon[10]);
-                out.push(kon[11]);
-                out.extend_from_slice(&kon[16..19]);
-                out.push(kon[19]);
-                out.extend_from_slice(&kon[12..16]);
-                return out;
+            if !matches!(kind, ExpandedKind::Beam20 { .. }) {
+                return vec![n1, n2, n2 + 1, n1 + 1, n1 + 3, n2 + 3, n2 + 2, n1 + 2];
             }
-            let _ = element;
-            kon
+            let n3 = self.base_of(index, 2);
+            // `gen3dfrom1d.f` lines 80-122: brick corners 2/3/6/7 use the
+            // **third** axial station (`nodeb(*,nope)`), not the middle one.
+            let mut kon = [0i32; 20];
+            kon[0] = n1;
+            kon[1] = n3;
+            kon[2] = n3 + 1;
+            kon[3] = n1 + 1;
+            kon[4] = n1 + 3;
+            kon[5] = n3 + 3;
+            kon[6] = n3 + 2;
+            kon[7] = n1 + 2;
+            kon[8..20].copy_from_slice(&[
+                n2,
+                n3 + 4,
+                n2 + 1,
+                n1 + 4,
+                n2 + 3,
+                n3 + 6,
+                n2 + 2,
+                n1 + 6,
+                n1 + 7,
+                n3 + 7,
+                n3 + 5,
+                n1 + 5,
+            ]);
+            let mut out = Vec::with_capacity(20);
+            out.extend_from_slice(&kon[0..10]);
+            out.push(kon[10]);
+            out.push(kon[11]);
+            out.extend_from_slice(&kon[16..19]);
+            out.push(kon[19]);
+            out.extend_from_slice(&kon[12..16]);
+            out
         }
     }
-}
-
-/// 0-based local index of `node` in `element`.
-fn local_of(model: &Model, element: usize, node: usize) -> usize {
-    model.elements[element]
-        .nodes
-        .iter()
-        .position(|&n| n == node)
-        .unwrap_or(0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1713,17 +1870,15 @@ fn plane_normal(model: &Model, element: usize, local: usize) -> [f64; 3] {
         _ => 8,
     };
     let n = el.nodes.len().min(corner);
-    let xl: Vec<[f64; 3]> = el.nodes[..n]
-        .iter()
-        .map(|&index| model.nodes[index].x)
-        .collect();
     let (dxi, deta) = shell_derivatives(n, xi, et);
     let mut xs = [[0.0; 2]; 3];
-    for (i, row) in xs.iter_mut().enumerate() {
-        for (j, value) in row.iter_mut().enumerate() {
-            *value = (0..n)
-                .map(|k| xl[k][i] * if j == 0 { dxi[k] } else { deta[k] })
-                .sum();
+    for k in 0..n {
+        let x = model.nodes[el.nodes[k]].x;
+        let wx = dxi[k];
+        let wy = deta[k];
+        for (i, row) in xs.iter_mut().enumerate() {
+            row[0] += x[i] * wx;
+            row[1] += x[i] * wy;
         }
     }
     let normal = [
@@ -1735,9 +1890,10 @@ fn plane_normal(model: &Model, element: usize, local: usize) -> [f64; 3] {
 }
 
 /// Derivatives of the shape functions at `(xi, et)` (`norshell3/4/6/8.f`).
-fn shell_derivatives(n: usize, xi: f64, et: f64) -> (Vec<f64>, Vec<f64>) {
-    let mut dxi = vec![0.0; n];
-    let mut deta = vec![0.0; n];
+/// Fixed-size storage avoids two heap allocations per plane/shell node.
+fn shell_derivatives(n: usize, xi: f64, et: f64) -> ([f64; 8], [f64; 8]) {
+    let mut dxi = [0.0; 8];
+    let mut deta = [0.0; 8];
     if n == 3 {
         // `src/norshell3.f`
         dxi[0] = -1.0;
@@ -1793,10 +1949,19 @@ fn shell_derivatives(n: usize, xi: f64, et: f64) -> (Vec<f64>, Vec<f64>) {
 /// Tangent, normal and "user normal" flag of a beam/truss at a local node
 /// (`src/gen3dnor.f`, beam branch, with the truss 1-direction of
 /// `src/solidsections.f`).
-fn beam_normal(model: &Model, element: usize, local: usize) -> ([f64; 3], [f64; 3], bool) {
+fn beam_normal(
+    model: &Model,
+    index: &ModelIndex,
+    element: usize,
+    local: usize,
+) -> ([f64; 3], [f64; 3], bool) {
     let el = &model.elements[element];
-    let xl: Vec<[f64; 3]> = el.nodes.iter().map(|&index| model.nodes[index].x).collect();
-    let tangent = if xl.len() >= 3 {
+    let tangent = if el.nodes.len() >= 3 {
+        let xl = [
+            model.nodes[el.nodes[0]].x,
+            model.nodes[el.nodes[1]].x,
+            model.nodes[el.nodes[2]].x,
+        ];
         let xi = [-1.0, 0.0, 1.0][local.min(2)];
         let mut t = [0.0; 3];
         for c in 0..3 {
@@ -1804,6 +1969,7 @@ fn beam_normal(model: &Model, element: usize, local: usize) -> ([f64; 3], [f64; 
         }
         t
     } else {
+        let xl = [model.nodes[el.nodes[0]].x, model.nodes[el.nodes[1]].x];
         let mut t = [0.0; 3];
         for c in 0..3 {
             t[c] = (xl[1][c] - xl[0][c]) / 2.0;
@@ -1811,12 +1977,10 @@ fn beam_normal(model: &Model, element: usize, local: usize) -> ([f64; 3], [f64; 
         t
     };
     let tangent = normalize(tangent).unwrap_or([0.0, 0.0, 1.0]);
-    let user = model
-        .section_of(element)
-        .and_then(|s| match &model.sections[s] {
-            Section::Beam { normal, .. } => *normal,
-            _ => None,
-        });
+    let user = index.section(model, element).and_then(|section| match section {
+        Section::Beam { normal, .. } => *normal,
+        _ => None,
+    });
     if let Some(p) = user
         && let Some(p) = normalize(p)
     {
@@ -1832,7 +1996,12 @@ fn beam_normal(model: &Model, element: usize, local: usize) -> ([f64; 3], [f64; 
     // element chord as "direction 1"; beams without a `*BEAM SECTION` data
     // line use `(0,0,-1)` (`src/gen3dnor.f`).
     let direction1 = if matches!(el.etype.family(), ElementFamily::Truss) {
-        truss_direction1(xl.last().copied().unwrap_or(xl[0]), xl[0])
+        let first = model.nodes[el.nodes[0]].x;
+        let last = el
+            .nodes
+            .last()
+            .map_or(first, |&node| model.nodes[node].x);
+        truss_direction1(last, first)
     } else {
         [0.0, 0.0, -1.0]
     };

@@ -1,11 +1,198 @@
 //! Minimal symmetric sparse matrix used for the global stiffness matrix.
 //!
-//! Assembly is done with triplets ([`SparseMatrix::add`]); once all elements
-//! have contributed, [`SparseMatrix::finish`] sorts and sums the triplets into
-//! a compressed sparse row (CSR) layout.  Only the symmetric part is stored
-//! conceptually: [`SparseMatrix::add`] inserts both `(i, j)` and `(j, i)`, so
-//! the resulting matrix is exactly symmetric and matrix-vector products use
-//! the full (both-triangle) representation.
+//! Assembly can use arbitrary triplets ([`SparseMatrix::add`], sorted/summed by
+//! [`SparseMatrix::finish`]) or the direct finite-element path
+//! ([`SymmetricPatternBuilder`] -> [`SymmetricAssembler`]), which builds the
+//! upper-triangle CSR pattern from connectivity and scatters values without a
+//! global triplet sort.  Only the symmetric part is stored conceptually; the
+//! finished matrix is exactly symmetric and matrix-vector products use the
+//! full (both-triangle) representation.
+
+
+/// Sparse upper-triangle pattern builder for finite-element assembly.
+///
+/// Callers add element dof lists once; [`SymmetricPatternBuilder::build`]
+/// sorts and deduplicates each row's upper-triangle columns and returns a
+/// [`SymmetricAssembler`] that scatters element matrices directly into CSR
+/// storage.  This avoids materialising and globally sorting one triplet per
+/// element entry (the dominant memory and time cost of `SparseMatrix::add`).
+pub struct SymmetricPatternBuilder {
+    n: usize,
+    rows: Vec<Vec<usize>>,
+}
+
+impl SymmetricPatternBuilder {
+    /// Empty `n x n` pattern.
+    pub fn new(n: usize) -> Self {
+        Self {
+            n,
+            rows: vec![Vec::new(); n],
+        }
+    }
+
+    /// Register all upper-triangle dof pairs of one element.
+    pub fn add_element(&mut self, dofs: &[usize]) {
+        for (a, &da) in dofs.iter().enumerate() {
+            if da >= self.n {
+                continue;
+            }
+            for &db in &dofs[a..] {
+                if db >= self.n {
+                    continue;
+                }
+                let (row, column) = if da <= db { (da, db) } else { (db, da) };
+                self.rows[row].push(column);
+            }
+        }
+    }
+
+    /// Finish the pattern and allocate the value storage.
+    pub fn build(mut self) -> SymmetricAssembler {
+        let mut row_ptr = Vec::with_capacity(self.n + 1);
+        let mut columns = Vec::new();
+        row_ptr.push(0);
+        for row in &mut self.rows {
+            row.sort_unstable();
+            row.dedup();
+            columns.append(row);
+            row_ptr.push(columns.len());
+        }
+        let nnz = columns.len();
+        SymmetricAssembler {
+            n: self.n,
+            row_ptr,
+            columns,
+            values: vec![0.0; nnz],
+            touched: vec![false; nnz],
+        }
+    }
+}
+
+/// Direct CSR accumulator over a symmetric upper-triangle pattern.
+pub struct SymmetricAssembler {
+    n: usize,
+    /// Upper-triangle row pointers (`len == n + 1`).
+    row_ptr: Vec<usize>,
+    /// Upper-triangle column indices (`column >= row`, sorted per row).
+    columns: Vec<usize>,
+    /// Upper-triangle accumulated values.
+    values: Vec<f64>,
+    /// Whether any nonzero local contribution reached an entry.  Untouched
+    /// pattern entries (for example from an element that later failed) are
+    /// dropped from the finished matrix, preserving the triplet semantics.
+    touched: Vec<bool>,
+}
+
+impl SymmetricAssembler {
+    /// Add an element matrix (`size x size` active block at `stride` row
+    /// stride) into its global dof positions.
+    pub fn add_element_matrix(&mut self, dofs: &[usize], local: &[f64], stride: usize) {
+        let size = dofs.len();
+        for a in 0..size {
+            let row_index = a * stride;
+            for b in a..size {
+                let value = local[row_index + b];
+                if value != 0.0 {
+                    self.add(dofs[a], dofs[b], value);
+                }
+            }
+        }
+    }
+
+    /// Add one symmetric entry `(i, j)`.
+    pub fn add(&mut self, i: usize, j: usize, value: f64) {
+        if i >= self.n || j >= self.n || !value.is_finite() {
+            return;
+        }
+        let (row, column) = if i <= j { (i, j) } else { (j, i) };
+        let start = self.row_ptr[row];
+        let end = self.row_ptr[row + 1];
+        let Ok(offset) = self.columns[start..end].binary_search(&column) else {
+            return;
+        };
+        let index = start + offset;
+        self.values[index] += value;
+        if value != 0.0 {
+            self.touched[index] = true;
+        }
+    }
+
+    /// Number of structural entries in the finished full-symmetric matrix.
+    pub fn nnz(&self) -> usize {
+        let mut total = 0usize;
+        for index in 0..self.values.len() {
+            if self.touched[index] {
+                total += 1;
+                let row = self.row_of(index);
+                if self.columns[index] != row {
+                    total += 1;
+                }
+            }
+        }
+        total
+    }
+
+    fn row_of(&self, index: usize) -> usize {
+        match self.row_ptr.binary_search(&index) {
+            Ok(row) => row,
+            Err(row) => row.saturating_sub(1),
+        }
+    }
+
+    /// Expand the accumulated upper triangle into a finished full-symmetric
+    /// CSR matrix whose rows have ascending column indices.
+    pub fn finish(self) -> SparseMatrix {
+        let n = self.n;
+        let mut indptr = vec![0usize; n + 1];
+        for row in 0..n {
+            for index in self.row_ptr[row]..self.row_ptr[row + 1] {
+                if !self.touched[index] {
+                    continue;
+                }
+                let column = self.columns[index];
+                indptr[row + 1] += 1;
+                if row != column {
+                    indptr[column + 1] += 1;
+                }
+            }
+        }
+        for row in 0..n {
+            indptr[row + 1] += indptr[row];
+        }
+        let nnz = indptr[n];
+        let mut indices = vec![0usize; nnz];
+        let mut values = vec![0.0f64; nnz];
+        let mut cursor = indptr[..n].to_vec();
+        for row in 0..n {
+            for index in self.row_ptr[row]..self.row_ptr[row + 1] {
+                if !self.touched[index] {
+                    continue;
+                }
+                let column = self.columns[index];
+                let value = self.values[index];
+                let slot = cursor[row];
+                indices[slot] = column;
+                values[slot] = value;
+                cursor[row] = slot + 1;
+                if row != column {
+                    let slot = cursor[column];
+                    indices[slot] = row;
+                    values[slot] = value;
+                    cursor[column] = slot + 1;
+                }
+            }
+        }
+        SparseMatrix {
+            n,
+            triplets: Vec::new(),
+            unsymmetric: Vec::new(),
+            indptr,
+            indices,
+            values,
+            finished: true,
+        }
+    }
+}
 
 /// A square sparse matrix in CSR form, built from triplets.
 #[derive(Debug, Clone, Default)]
@@ -472,6 +659,35 @@ mod tests {
         let dense = k.dense_submatrix(&[0, 1]);
         assert_eq!(dense, vec![0.0, 2.0, 7.0, 0.0]);
         assert!(!k.is_symmetric(1e-12));
+    }
+
+    #[test]
+    fn pattern_assembler_matches_triplet_assembly() {
+        let elements = [vec![0usize, 1, 2], vec![1, 2, 3], vec![2, 3, 4]];
+        let mut pattern = SymmetricPatternBuilder::new(5);
+        for dofs in &elements {
+            pattern.add_element(dofs);
+        }
+        let mut csr = pattern.build();
+        let mut triplets = SparseMatrix::with_capacity(5, 32);
+        for (index, dofs) in elements.iter().enumerate() {
+            let n = dofs.len();
+            for a in 0..n {
+                for b in a..n {
+                    let value = (index as f64 + 1.0) * (a as f64 + 1.0) + b as f64 * 0.5;
+                    csr.add(dofs[a], dofs[b], value);
+                    triplets.add(dofs[a], dofs[b], value);
+                }
+            }
+        }
+        let csr = csr.finish();
+        let mut triplets = triplets;
+        triplets.finish();
+        assert_eq!(csr.nnz(), triplets.nnz());
+        assert_eq!(csr.csr(), triplets.csr());
+        let mut pattern = SymmetricPatternBuilder::new(2);
+        pattern.add_element(&[0, 1]);
+        assert_eq!(pattern.build().finish().nnz(), 0);
     }
 
     #[test]

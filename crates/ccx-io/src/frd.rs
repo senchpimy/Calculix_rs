@@ -108,7 +108,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
-use ccx_model::{ElementFamily, ElementType, Model, OutputRequest, StepResult};
+use ccx_model::{ElementFamily, ElementType, Model, ModelIndex, OutputRequest, StepResult};
 
 use crate::contact::ContactFrdBlock;
 use crate::expand::{
@@ -270,10 +270,20 @@ pub fn write_frd_expanded_with_outputs(
     // ordinary writer is already a pass-through.  A composite shell expands
     // to one brick per layer; if the hand-off collapsed the layer
     // connectivities (all layer bricks pointing at the same block), repair
-    // them from the still-present generated nodes before writing.
-    let mut repaired = model.clone();
-    repair_collapsed_layers(&mut repaired);
-    write_frd_with_outputs(path, &repaired, results, &[], opts, contact, extra)
+    // them from the still-present generated nodes before writing.  Compute
+    // the repairs first so the common case does not clone the whole model.
+    let repairs = collapsed_layer_repairs(model);
+    let repaired = if repairs.is_empty() {
+        None
+    } else {
+        let mut clone = model.clone();
+        for (element, nodes) in repairs {
+            clone.elements[element].nodes = nodes;
+        }
+        Some(clone)
+    };
+    let model_ref = repaired.as_ref().unwrap_or(model);
+    write_frd_with_outputs(path, model_ref, results, &[], opts, contact, extra)
 }
 
 /// Restore the per-layer connectivity of a composite shell whose layer bricks
@@ -284,7 +294,7 @@ pub fn write_frd_expanded_with_outputs(
 /// `element_slot` for all layers, the layer bricks share the last block's
 /// connectivity.  The preceding blocks are still in `model.nodes`; only the
 /// connectivity needs the `-3·(layers-1-i)` shift.
-fn repair_collapsed_layers(model: &mut Model) {
+fn collapsed_layer_repairs(model: &Model) -> Vec<(usize, Vec<usize>)> {
     use std::collections::HashMap;
     let ids = |element: &ccx_model::Element| -> Vec<i32> {
         element
@@ -300,6 +310,7 @@ fn repair_collapsed_layers(model: &mut Model) {
         }
         groups.entry(ids(element)).or_default().push(index);
     }
+    let mut repairs = Vec::new();
     for group in groups.values().filter(|group| group.len() > 1) {
         let layers = group.len();
         let last = *group.last().expect("non-empty");
@@ -310,12 +321,12 @@ fn repair_collapsed_layers(model: &mut Model) {
                 .iter()
                 .map(|id| model.node_map.get(&(id + offset)).copied())
                 .collect();
-            let Some(shifted) = shifted else {
-                continue;
-            };
-            model.elements[element_index].nodes = shifted;
+            if let Some(shifted) = shifted {
+                repairs.push((element_index, shifted));
+            }
         }
     }
+    repairs
 }
 
 /// Write a `.frd` file including the `*STEADY STATE DYNAMICS` response.
@@ -589,6 +600,7 @@ impl Requests {
 /// material comes from the first element of the node.
 fn thermal_strain_on_mesh(
     model: &Model,
+    tables: &ModelIndex,
     result: &StepResult,
     mesh: &crate::expand::OutputMesh,
 ) -> Vec<[f64; 6]> {
@@ -609,9 +621,7 @@ fn thermal_strain_on_mesh(
     }
     let mut node_material: Vec<Option<usize>> = vec![None; model.nodes.len()];
     for (element_index, element) in model.elements.iter().enumerate() {
-        let material = model
-            .section_of(element_index)
-            .map(|index| model.sections[index].material());
+        let material = tables.material_of(element_index);
         for &node in &element.nodes {
             if let Some(slot) = node_material.get_mut(node)
                 && slot.is_none()
@@ -696,6 +706,18 @@ fn write_frd_to<W: Write>(
         .expand
         .unwrap_or_else(|| three_dimensional_output(model));
     let mesh = build_output_mesh(model, three_d);
+    let tables = ModelIndex::build(model);
+    let network_mask = {
+        let mut mask = vec![false; model.nodes.len()];
+        for node in network_nodes(model) {
+            if let Some(slot) = mask.get_mut(node) {
+                *slot = true;
+            }
+        }
+        mask
+    };
+    let mut selector = SelectionScratch::new(model.nodes.len(), model.elements.len(), mesh.nodes.len());
+    let mut selected: Vec<&OutNode> = Vec::with_capacity(mesh.nodes.len());
     // `src/frdfluidfem.f` writes the CFD mesh with a blank entity count in
     // the `2C`/`3C` records (unlike `src/frd.c`).
     let cfd = is_cfd_model(model);
@@ -724,9 +746,10 @@ fn write_frd_to<W: Write>(
         if let Some(selection) = &requests.disp
             && opts.write_displacements
         {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_nodal_vector_selected(out, &nodes, &result.nodal.displacements, "DISP", "D")?;
+            write_nodal_vector_selected(out, nodes, &result.nodal.displacements, "DISP", "D")?;
         }
 
         // `NT` is a nodal output request like any other, but `src/frd.c`
@@ -736,9 +759,10 @@ fn write_frd_to<W: Write>(
         if let Some(selection) = &requests.temperature
             && step_has_temperature(model, result.step)
         {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "NDTEMP", "T", "T", 1, 1, |node| {
+            write_scalar_block(out, nodes, "NDTEMP", "T", "T", 1, 1, |node| {
                 result
                     .nodal
                     .temperatures
@@ -749,28 +773,32 @@ fn write_frd_to<W: Write>(
         }
 
         if let Some(selection) = &requests.velocity {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_nodal_vector_selected(out, &nodes, &result.nodal.velocities, "VELO", "V")?;
+            write_nodal_vector_selected(out, nodes, &result.nodal.velocities, "VELO", "V")?;
         }
 
         if let Some(selection) = &requests.acceleration {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_nodal_vector_selected(out, &nodes, &result.nodal.accelerations, "ACCE", "A")?;
+            write_nodal_vector_selected(out, nodes, &result.nodal.accelerations, "ACCE", "A")?;
         }
 
         // Three-dimensional CFD blocks of `src/frdfluidfem.f`.
         if let Some(selection) = &requests.cfd_velocity {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_nodal_vector_selected(out, &nodes, &result.nodal.displacements, "V3DF", "V")?;
+            write_nodal_vector_selected(out, nodes, &result.nodal.displacements, "V3DF", "V")?;
         }
 
         if let Some(selection) = &requests.cfd_pressure {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "PS3DF", "PS", "PS", 1, 1, |node| {
+            write_scalar_block(out, nodes, "PS3DF", "PS", "PS", 1, 1, |node| {
                 // `ccx-solver::fluid` stores the CFD pressure in the first
                 // reaction slot (the `.dat` writer reads it the same way).
                 result
@@ -782,9 +810,10 @@ fn write_frd_to<W: Write>(
         }
 
         if let Some(selection) = &requests.cfd_temperature {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "TS3DF", "TS", "TS", 1, 1, |node| {
+            write_scalar_block(out, nodes, "TS3DF", "TS", "TS", 1, 1, |node| {
                 result
                     .nodal
                     .temperatures
@@ -801,9 +830,10 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.cfd_stress.as_ref())
         {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_cfd_stress_block(out, &nodes, values)?;
+            write_cfd_stress_block(out, nodes, values)?;
         }
 
         // `TURB` -> `TURB3DF`: K, OM, NUT, Y+, U+ (`src/frdfluidfem.f`).
@@ -813,9 +843,10 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.cfd_turbulence.as_ref())
         {
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_cfd_turbulence_block(out, &nodes, values)?;
+            write_cfd_turbulence_block(out, nodes, values)?;
         }
 
         if let Some(selection) = &requests.stress
@@ -849,9 +880,10 @@ fn write_frd_to<W: Write>(
                     }
                 });
                 let values = values.as_ref().map_err(clone_error)?;
-                let nodes = selected_nodes(model, &mesh, selection, true);
+                select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+                let nodes = &selected;
                 begin_block(out, &mut loadcase, result, nodes.len())?;
-                write_tensor_block_selected(out, &nodes, &mesh, values, "STRESS", "S", false)?;
+                write_tensor_block_selected(out, nodes, &mesh, values, "STRESS", "S", false)?;
             }
         }
 
@@ -862,15 +894,16 @@ fn write_frd_to<W: Write>(
                 nodal_strain_on_mesh(model, result, &mesh, opts.method).map_err(invalid_data)
             });
             let values = values.as_ref().map_err(clone_error)?;
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_tensor_block_selected(out, &nodes, &mesh, values, "TOSTRAIN", "E", true)?;
+            write_tensor_block_selected(out, nodes, &mesh, values, "TOSTRAIN", "E", true)?;
         }
 
         if let Some(selection) = &requests.mechanical_strain
             && opts.write_stress
         {
-            let thermal = thermal_strain_on_mesh(model, result, &mesh);
+            let thermal = thermal_strain_on_mesh(model, &tables, result, &mesh);
             let total = strain.get_or_insert_with(|| {
                 nodal_strain_on_mesh(model, result, &mesh, opts.method).map_err(invalid_data)
             });
@@ -886,18 +919,20 @@ fn write_frd_to<W: Write>(
                     mechanical
                 })
                 .collect();
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_tensor_block_selected(out, &nodes, &mesh, &values, "MESTRAIN", "ME", true)?;
+            write_tensor_block_selected(out, nodes, &mesh, &values, "MESTRAIN", "ME", true)?;
         }
 
         if let Some(selection) = &requests.thermal_strain
             && opts.write_stress
         {
-            let values = thermal_strain_on_mesh(model, result, &mesh);
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            let values = thermal_strain_on_mesh(model, &tables, result, &mesh);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_tensor_block_selected(out, &nodes, &mesh, &values, "THSTRAIN", "TH", true)?;
+            write_tensor_block_selected(out, nodes, &mesh, &values, "THSTRAIN", "TH", true)?;
         }
 
         if let Some(selection) = &requests.force {
@@ -908,9 +943,10 @@ fn write_frd_to<W: Write>(
             // the moment part of the rotational DOFs, which the port's
             // `NodalResults` does not carry) cannot be recovered here.  The
             // sum over a group still equals the source-node reaction.
-            let nodes = selected_nodes(model, &mesh, selection, false);
+            select_nodes_into(&mesh, selection, false, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_nodal_vector_selected(out, &nodes, &result.nodal.reactions, "FORC", "F")?;
+            write_nodal_vector_selected(out, nodes, &result.nodal.reactions, "FORC", "F")?;
         }
 
         // `PEEQ` block of `src/frd.c` lines 1592-1611 (` -4  PE`), before
@@ -921,9 +957,10 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.peeq.as_ref())
         {
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "PE", "PE", "PE", 1, 1, |node| {
+            write_scalar_block(out, nodes, "PE", "PE", "PE", 1, 1, |node| {
                 values.get(node.owner).copied().unwrap_or(0.0)
             })?;
         }
@@ -937,7 +974,8 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.damage.as_ref())
         {
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
             writeln!(out, " -4  DAM         1    1")?;
             writeln!(out, " -5  DAM         1    1    0    0")?;
@@ -945,7 +983,7 @@ fn write_frd_to<W: Write>(
             for node in nodes {
                 let value = values.get(node.owner).copied().unwrap_or(0.0);
                 if value != 0.0 {
-                    writeln!(out, " -1{:>10}{}", node.id, frd_value_float(value))?;
+                    writeln!(out, " -1{:>10}{}", node.id, FrdValueFloat(value))?;
                 }
             }
             writeln!(out, " -3")?;
@@ -956,14 +994,15 @@ fn write_frd_to<W: Write>(
                 nodal_energy_on_mesh(model, result, &mesh, opts.method).map_err(invalid_data)
             });
             let values = values.as_ref().map_err(clone_error)?;
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
             writeln!(out, " -4  ENER        1    1")?;
             writeln!(out, " -5  ENER        1    1    0    0")?;
             for node in nodes {
                 let slot = mesh.slot_of(node.id).unwrap_or(usize::MAX);
                 let value = values.get(slot).copied().unwrap_or(0.0);
-                writeln!(out, " -1{:>10}{}", node.id, frd_value_float(value))?;
+                writeln!(out, " -1{:>10}{}", node.id, FrdValueFloat(value))?;
             }
             writeln!(out, " -3")?;
         }
@@ -993,15 +1032,17 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.sdv.as_ref())
         {
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_sdv_block(out, &nodes, values)?;
+            write_sdv_block(out, nodes, values)?;
         }
 
         if let Some(selection) = &requests.flux {
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_flux_block(out, &nodes, model, result)?;
+            write_flux_block(out, nodes, model, result)?;
         }
 
         if let Some(selection) = &requests.error
@@ -1012,13 +1053,14 @@ fn write_frd_to<W: Write>(
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.error.clone())
                 .unwrap_or_else(|| crate::error_estimator::error_estimator(model, result));
-            let nodes = selected_nodes(model, &mesh, selection, true);
+            select_nodes_into(&mesh, selection, true, None, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
             writeln!(out, " -4  ERROR       1    1")?;
             writeln!(out, " -5  STR(%)      1    1    0    0")?;
             for node in nodes {
                 let value = values.get(node.owner).copied().unwrap_or(0.0);
-                writeln!(out, " -1{:>10}{}", node.id, frd_value_float(value))?;
+                writeln!(out, " -1{:>10}{}", node.id, FrdValueFloat(value))?;
             }
             writeln!(out, " -3")?;
         }
@@ -1028,62 +1070,69 @@ fn write_frd_to<W: Write>(
         // with `inum < 0` (network `D` elements and their `*EQUATION`
         // partners) are written.
         if let Some(selection) = &requests.network_total_temperature {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "TOTEMP", "TT", "TT", 1, 1, |node| {
+            write_scalar_block(out, nodes, "TOTEMP", "TT", "TT", 1, 1, |node| {
                 network_component(result, node.owner, 2)
             })?;
         }
 
         if let Some(selection) = &requests.network_flow {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "MAFLOW", "MF", "MF", 1, 1, |node| {
+            write_scalar_block(out, nodes, "MAFLOW", "MF", "MF", 1, 1, |node| {
                 network_component(result, node.owner, 0)
             })?;
         }
 
         if let Some(selection) = &requests.network_total_pressure {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "TOPRES", "PT", "PT", 1, 1, |node| {
+            write_scalar_block(out, nodes, "TOPRES", "PT", "PT", 1, 1, |node| {
                 network_component(result, node.owner, 1)
             })?;
         }
 
         if let Some(selection) = &requests.network_pressure {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "STPRES", "PS", "PS", 1, 1, |node| {
+            write_scalar_block(out, nodes, "STPRES", "PS", "PS", 1, 1, |node| {
                 network_component(result, node.owner, 1)
             })?;
         }
 
         if let Some(selection) = &requests.network_depth {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
-            write_scalar_block(out, &nodes, "DEPTH", "DEPTH", "DEPTH", 1, 1, |node| {
+            write_scalar_block(out, nodes, "DEPTH", "DEPTH", "DEPTH", 1, 1, |node| {
                 network_component(result, node.owner, 1)
             })?;
         }
 
         if let Some(selection) = &requests.network_critical_depth {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
             // The port's network solution does not carry the critical depth
             // (`v(3)` of `initialchannel.f`); the block is still written with
             // zeros so that the requested layout exists.
-            write_scalar_block(out, &nodes, "HCRIT", "HCRIT", "HCRIT", 1, 1, |_| 0.0)?;
+            write_scalar_block(out, nodes, "HCRIT", "HCRIT", "HCRIT", 1, 1, |_| 0.0)?;
         }
 
         if let Some(selection) = &requests.network_static_temperature {
-            let nodes = selected_network_nodes(model, &mesh, selection);
+            select_network_nodes_into(&mesh, selection, &network_mask, &mut selected, &mut selector);
+            let nodes = &selected;
             begin_block(out, &mut loadcase, result, nodes.len())?;
             let static_temperature = extra
                 .iter()
                 .find(|entry| entry.step == result.step && entry.increment == result.increment)
                 .and_then(|entry| entry.network_static_temperature.as_deref());
-            write_scalar_block(out, &nodes, "STTEMP", "TS", "TS", 1, 1, |node| {
+            write_scalar_block(out, nodes, "STTEMP", "TS", "TS", 1, 1, |node| {
                 static_temperature
                     .and_then(|values| values.get(node.owner).copied())
                     .unwrap_or_else(|| network_component(result, node.owner, 2))
@@ -1137,7 +1186,8 @@ fn write_frd_to<W: Write>(
                 let increment = frequency_index + 1;
                 for request in &requests {
                     let selection = Selection::from_request(request);
-                    let nodes = selected_nodes(model, &mesh, &selection, false);
+                    select_nodes_into(&mesh, &selection, false, None, &mut selected, &mut selector);
+                    let nodes = &selected;
                     writeln!(out, "{}", pstep_line(loadcase + 1, increment, set.step + 1))?;
                     writeln!(
                         out,
@@ -1146,7 +1196,7 @@ fn write_frd_to<W: Write>(
                     )?;
                     write_nodal_vector_selected(
                         out,
-                        &nodes,
+                        nodes,
                         &response.real_displacement,
                         "DISP",
                         "D",
@@ -1155,7 +1205,8 @@ fn write_frd_to<W: Write>(
                 }
                 for request in &requests {
                     let selection = Selection::from_request(request);
-                    let nodes = selected_nodes(model, &mesh, &selection, false);
+                    select_nodes_into(&mesh, &selection, false, None, &mut selected, &mut selector);
+                    let nodes = &selected;
                     writeln!(out, "{}", pstep_line(loadcase + 1, increment, set.step + 1))?;
                     writeln!(
                         out,
@@ -1164,7 +1215,7 @@ fn write_frd_to<W: Write>(
                     )?;
                     write_nodal_vector_selected(
                         out,
-                        &nodes,
+                        nodes,
                         &response.imaginary_displacement,
                         "DISPI",
                         "D",
@@ -1207,42 +1258,128 @@ fn begin_block<W: Write>(
     Ok(())
 }
 
-/// Nodes written by one result block, honouring `NSET=` and (for the
-/// element-derived blocks) `ELSET=`.
-fn selected_nodes<'a>(
-    model: &Model,
+/// Reusable selection buffers for the output blocks: epoch marks avoid both
+/// `O(nodes · set)` linear membership tests and a fresh `BTreeSet`/`Vec`
+/// allocation per block.
+struct SelectionScratch {
+    node_epoch: Vec<u32>,
+    node_clock: u32,
+    source_epoch: Vec<u32>,
+    source_clock: u32,
+    element_node_epoch: Vec<u32>,
+    element_node_clock: u32,
+}
+
+impl SelectionScratch {
+    fn new(nodes: usize, elements: usize, mesh_nodes: usize) -> Self {
+        Self {
+            node_epoch: vec![0; nodes],
+            node_clock: 0,
+            source_epoch: vec![0; elements],
+            source_clock: 0,
+            element_node_epoch: vec![0; mesh_nodes],
+            element_node_clock: 0,
+        }
+    }
+
+    fn next_node(&mut self) -> u32 {
+        self.node_clock = self.node_clock.wrapping_add(1);
+        if self.node_clock == 0 {
+            self.node_epoch.fill(0);
+            self.node_clock = 1;
+        }
+        self.node_clock
+    }
+
+    fn next_source(&mut self) -> u32 {
+        self.source_clock = self.source_clock.wrapping_add(1);
+        if self.source_clock == 0 {
+            self.source_epoch.fill(0);
+            self.source_clock = 1;
+        }
+        self.source_clock
+    }
+
+    fn next_element_node(&mut self) -> u32 {
+        self.element_node_clock = self.element_node_clock.wrapping_add(1);
+        if self.element_node_clock == 0 {
+            self.element_node_epoch.fill(0);
+            self.element_node_clock = 1;
+        }
+        self.element_node_clock
+    }
+}
+
+/// Fill `out` with the nodes of one result block, honouring `NSET=` and
+/// (for the element-derived blocks) `ELSET=`.  The output vector and mark
+/// buffers are reused by the caller across blocks and increments.
+#[allow(clippy::too_many_arguments)]
+fn select_nodes_into<'a>(
     mesh: &'a OutputMesh,
     selection: &Selection,
     element_derived: bool,
-) -> Vec<&'a OutNode> {
-    let element_nodes: Option<std::collections::BTreeSet<i32>> = if element_derived {
+    network: Option<&[bool]>,
+    out: &mut Vec<&'a OutNode>,
+    scratch: &mut SelectionScratch,
+) {
+    out.clear();
+    let node_clock = selection.node_set.as_ref().map(|set| {
+        let clock = scratch.next_node();
+        for &owner in set {
+            if let Some(slot) = scratch.node_epoch.get_mut(owner) {
+                *slot = clock;
+            }
+        }
+        clock
+    });
+    let element_clock = if element_derived {
         selection.element_set.as_ref().map(|set| {
-            mesh.elements
-                .iter()
-                .filter(|element| set.contains(&element.source))
-                .flat_map(|element| element.nodes.iter().copied())
-                .collect()
+            let source_clock = scratch.next_source();
+            for &source in set {
+                if let Some(slot) = scratch.source_epoch.get_mut(source) {
+                    *slot = source_clock;
+                }
+            }
+            let node_clock = scratch.next_element_node();
+            for element in &mesh.elements {
+                if scratch
+                    .source_epoch
+                    .get(element.source)
+                    .copied()
+                    == Some(source_clock)
+                {
+                    for &id in &element.nodes {
+                        if let Ok(slot) = mesh.nodes.binary_search_by_key(&id, |node| node.id)
+                            && let Some(mark) = scratch.element_node_epoch.get_mut(slot)
+                        {
+                            *mark = node_clock;
+                        }
+                    }
+                }
+            }
+            node_clock
         })
     } else {
         None
     };
-    mesh.nodes
-        .iter()
-        .filter(|node| {
-            if let Some(set) = &selection.node_set
-                && !set.contains(&node.owner)
-            {
-                return false;
-            }
-            if let Some(ids) = &element_nodes
-                && !ids.contains(&node.id)
-            {
-                return false;
-            }
-            let _ = model;
-            true
-        })
-        .collect()
+    for (slot, node) in mesh.nodes.iter().enumerate() {
+        if let Some(clock) = node_clock
+            && scratch.node_epoch.get(node.owner).copied() != Some(clock)
+        {
+            continue;
+        }
+        if let Some(clock) = element_clock
+            && scratch.element_node_epoch.get(slot).copied() != Some(clock)
+        {
+            continue;
+        }
+        if let Some(mask) = network
+            && !mask.get(node.owner).copied().unwrap_or(false)
+        {
+            continue;
+        }
+        out.push(node);
+    }
 }
 
 /// Nodes that carry network/channel results (`inum < 0` in `frd.c`): the
@@ -1284,16 +1421,14 @@ fn network_nodes(model: &Model) -> std::collections::BTreeSet<usize> {
 }
 
 /// Selected network nodes only (`inum < 0`).
-fn selected_network_nodes<'a>(
-    model: &Model,
+fn select_network_nodes_into<'a>(
     mesh: &'a OutputMesh,
     selection: &Selection,
-) -> Vec<&'a OutNode> {
-    let network = network_nodes(model);
-    selected_nodes(model, mesh, selection, false)
-        .into_iter()
-        .filter(|node| network.contains(&node.owner))
-        .collect()
+    network: &[bool],
+    out: &mut Vec<&'a OutNode>,
+    scratch: &mut SelectionScratch,
+) {
+    select_nodes_into(mesh, selection, false, Some(network), out, scratch);
 }
 
 /// `DISP`/`FORC`/... vector block (`frdvector.c`) for all mesh nodes.
@@ -1326,7 +1461,7 @@ fn write_nodal_vector_selected<W: Write>(
         let value = values.get(node.owner).copied().unwrap_or(zero);
         write!(out, " -1{:>10}", node.id)?;
         for component in value {
-            write!(out, "{}", frd_value_float(component))?;
+            write!(out, "{}", FrdValueFloat(component))?;
         }
         writeln!(out)?;
     }
@@ -1350,7 +1485,7 @@ fn write_scalar_block<W: Write>(
     writeln!(out, " -4  {label:<10}  1    1")?;
     writeln!(out, " -5  {prefix:<12}{nfield:>1}    {ifield:>1}    0    0")?;
     for node in nodes {
-        writeln!(out, " -1{:>10}{}", node.id, frd_value_float(value(node)))?;
+        writeln!(out, " -1{:>10}{}", node.id, FrdValueFloat(value(node)))?;
     }
     writeln!(out, " -3")
 }
@@ -1379,7 +1514,7 @@ fn write_cfd_stress_block<W: Write>(
         let value = values.get(node.owner).copied().unwrap_or([0.0; 6]);
         write!(out, " -1{:>10}", node.id)?;
         for component in value {
-            write!(out, "{}", frd_value_float(component))?;
+            write!(out, "{}", FrdValueFloat(component))?;
         }
         writeln!(out)?;
     }
@@ -1400,7 +1535,7 @@ fn write_cfd_turbulence_block<W: Write>(
         let value = values.get(node.owner).copied().unwrap_or([0.0; 5]);
         write!(out, " -1{:>10}", node.id)?;
         for component in value {
-            write!(out, "{}", frd_value_float(component))?;
+            write!(out, "{}", FrdValueFloat(component))?;
         }
         writeln!(out)?;
     }
@@ -1427,7 +1562,7 @@ fn write_sdv_block<W: Write>(
                 write!(out, " -2          ")?;
             }
             for value in chunk {
-                write!(out, "{}", frd_value_float(*value))?;
+                write!(out, "{}", FrdValueFloat(*value))?;
             }
             writeln!(out)?;
         }
@@ -1487,7 +1622,7 @@ fn write_tensor_block_selected<W: Write>(
         // [xx, yy, zz, xy, xz, yz].
         write!(out, " -1{:>10}", node.id)?;
         for value in [s[0], s[1], s[2], s[3], s[5], s[4]] {
-            write!(out, "{}", frd_value_float(value))?;
+            write!(out, "{}", FrdValueFloat(value))?;
         }
         writeln!(out)?;
     }
@@ -1588,9 +1723,9 @@ fn write_nodes<W: Write>(out: &mut W, mesh: &OutputMesh, cfd: bool) -> io::Resul
             out,
             " -1{:>10}{}{}{}",
             node.id,
-            frd_value(node.x[0]),
-            frd_value(node.x[1]),
-            frd_value(node.x[2])
+            FrdValue(node.x[0]),
+            FrdValue(node.x[1]),
+            FrdValue(node.x[2])
         )?;
     }
     writeln!(out, " -3")
@@ -1686,7 +1821,7 @@ fn write_flux_block<W: Write>(
         let value = values.get(node.owner).copied().unwrap_or([0.0; 3]);
         write!(out, " -1{:>10}", node.id)?;
         for component in value {
-            write!(out, "{}", frd_value_float(component))?;
+            write!(out, "{}", FrdValueFloat(component))?;
         }
         writeln!(out)?;
     }
@@ -1799,30 +1934,90 @@ fn frd_time(time: f64) -> String {
     frd_value(time)
 }
 
-/// `%12.5E`: 12-wide scientific notation with a two digit exponent.
-fn frd_value(v: f64) -> String {
-    if !v.is_finite() {
-        return format!("{v:>12}");
+/// Stack buffer for `%12.5E` formatting without a heap allocation per value.
+struct FrdBuffer {
+    bytes: [u8; 32],
+    len: usize,
+}
+
+impl FrdBuffer {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 32],
+            len: 0,
+        }
     }
-    let s = format!("{:.5e}", v.abs());
-    let Some((mantissa, exponent)) = s.split_once('e') else {
-        return format!("{v:>12}");
+}
+
+impl std::fmt::Write for FrdBuffer {
+    fn write_str(&mut self, value: &str) -> std::fmt::Result {
+        let bytes = value.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.bytes.len() {
+            return Err(std::fmt::Error);
+        }
+        self.bytes[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
+
+fn fmt_frd_value(v: f64, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    if !v.is_finite() {
+        return write!(f, "{v:>12}");
+    }
+    let mut buffer = FrdBuffer::new();
+    std::fmt::write(&mut buffer, format_args!("{:.5e}", v.abs())).map_err(|_| std::fmt::Error)?;
+    let text = std::str::from_utf8(&buffer.bytes[..buffer.len]).map_err(|_| std::fmt::Error)?;
+    let Some((mantissa, exponent)) = text.split_once('e') else {
+        return write!(f, "{v:>12}");
     };
     let exponent: i32 = exponent.parse().unwrap_or(0);
-    let sign = if v.is_sign_negative() { "-" } else { "" };
-    let exp_sign = if exponent < 0 { '-' } else { '+' };
-    let body = format!("{sign}{mantissa}E{exp_sign}{:02}", exponent.abs());
-    if body.len() >= 12 {
-        body
-    } else {
-        format!("{body:>12}")
+    let negative = v.is_sign_negative();
+    let exp_negative = exponent < 0;
+    let exp_abs = exponent.abs();
+    let digits = if exp_abs < 100 { 2 } else { 3 };
+    let body_len = usize::from(negative) + mantissa.len() + 2 + digits;
+    for _ in body_len..12 {
+        f.write_str(" ")?;
     }
+    if negative {
+        f.write_str("-")?;
+    }
+    f.write_str(mantissa)?;
+    f.write_str(if exp_negative { "E-" } else { "E+" })?;
+    write!(f, "{exp_abs:0width$}", width = digits)
+}
+
+/// `Display` wrapper for the `%12.5E` format, writing directly into the
+/// output writer without allocating a `String`.
+struct FrdValue(f64);
+
+impl std::fmt::Display for FrdValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_frd_value(self.0, f)
+    }
+}
+
+/// `Display` wrapper applying the single-precision cast first
+/// (`frdselect.c` casts every result to `float` before printing).
+struct FrdValueFloat(f64);
+
+impl std::fmt::Display for FrdValueFloat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fmt_frd_value(f64::from(self.0 as f32), f)
+    }
+}
+
+/// `%12.5E`: 12-wide scientific notation with a two digit exponent.
+fn frd_value(v: f64) -> String {
+    format!("{}", FrdValue(v))
 }
 
 /// `%12.5E` of a single precision value: `frdselect.c` casts every result to
 /// `float` before printing (`(float)field[...]`).
 pub(crate) fn frd_value_float(v: f64) -> String {
-    frd_value(f64::from(v as f32))
+    format!("{}", FrdValueFloat(v))
 }
 
 /// FRD/CGX element type code for a solid element (see the module docs).

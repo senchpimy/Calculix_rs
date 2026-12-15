@@ -1298,25 +1298,6 @@ pub(crate) fn element_stiffness_into_with_section(
     element_stiffness_data(model, &data, out)
 }
 
-/// Resolve the owning section of every element in one pass.
-///
-/// [`ccx_model::Model::section_of`] scans the element list of every section,
-/// which is `O(elements²)` for the usual single-section solid models.  The
-/// assembly loops build this map once and pass the section index down.
-pub(crate) fn section_map(model: &Model) -> Vec<Option<usize>> {
-    let mut map = vec![None; model.elements.len()];
-    for (section_index, section) in model.sections.iter().enumerate() {
-        for &element in section.elements() {
-            if let Some(slot) = map.get_mut(element)
-                && slot.is_none()
-            {
-                *slot = Some(section_index);
-            }
-        }
-    }
-    map
-}
-
 /// `*ORIENTATION` of a section (local material axes for anisotropic elasticity).
 fn material_orientation<'a>(
     model: &'a Model,
@@ -1705,7 +1686,25 @@ pub(crate) fn active_dofs_per_node(
 /// Elements without inertia return a zero matrix; a missing density is *not*
 /// an error here (a massless model is reported by the frequency driver).
 pub fn element_mass(model: &Model, index: usize) -> Result<Vec<f64>, SolveError> {
-    let data = ElementData::new(model, index)?;
+    let element = model
+        .elements
+        .get(index)
+        .ok_or_else(|| SolveError::InvalidLoad(format!("unknown element index {index}")))?;
+    let section_index = model
+        .section_of(index)
+        .ok_or(SolveError::MissingSection {
+            element: element.id,
+        })?;
+    element_mass_with_section(model, index, section_index)
+}
+
+/// [`element_mass`] using a precomputed section index.
+pub(crate) fn element_mass_with_section(
+    model: &Model,
+    index: usize,
+    section_index: usize,
+) -> Result<Vec<f64>, SolveError> {
+    let data = ElementData::with_section(model, index, section_index)?;
     if let ElementType::Unsupported(kind) = &data.element.etype {
         let dofs = element_dofs_per_node(model, data.element);
         if dofs == 0 {
@@ -1845,7 +1844,25 @@ pub fn element_mass(model: &Model, index: usize) -> Result<Vec<f64>, SolveError>
 
 /// Damping matrix of an element (currently only `DASHPOTA`).
 pub fn element_damping(model: &Model, index: usize) -> Result<Vec<f64>, SolveError> {
-    let data = ElementData::new(model, index)?;
+    let element = model
+        .elements
+        .get(index)
+        .ok_or_else(|| SolveError::InvalidLoad(format!("unknown element index {index}")))?;
+    let section_index = model
+        .section_of(index)
+        .ok_or(SolveError::MissingSection {
+            element: element.id,
+        })?;
+    element_damping_with_section(model, index, section_index)
+}
+
+/// [`element_damping`] using a precomputed section index.
+pub(crate) fn element_damping_with_section(
+    model: &Model,
+    index: usize,
+    section_index: usize,
+) -> Result<Vec<f64>, SolveError> {
+    let data = ElementData::with_section(model, index, section_index)?;
     if data.element.etype != ElementType::DASHPOTA {
         let n = element_dofs_per_node(model, data.element);
         return Ok(vec![0.0; n * n]);
@@ -1943,7 +1960,27 @@ pub fn element_results(
     index: usize,
     u_local: &[f64],
 ) -> Result<Vec<IntegrationPointResult>, SolveError> {
-    let data = ElementData::new(model, index)?;
+    let element = model
+        .elements
+        .get(index)
+        .ok_or_else(|| SolveError::InvalidLoad(format!("unknown element index {index}")))?;
+    let section_index = model
+        .section_of(index)
+        .ok_or(SolveError::MissingSection {
+            element: element.id,
+        })?;
+    element_results_with_section(model, index, section_index, u_local)
+}
+
+/// [`element_results`] using a precomputed section index (the result loop
+/// resolves the section table once for the whole model).
+pub(crate) fn element_results_with_section(
+    model: &Model,
+    index: usize,
+    section_index: usize,
+    u_local: &[f64],
+) -> Result<Vec<IntegrationPointResult>, SolveError> {
+    let data = ElementData::with_section(model, index, section_index)?;
     if let ElementType::Unsupported(kind) = &data.element.etype {
         let dofs = element_dofs_per_node(model, data.element);
         if dofs == 0 {

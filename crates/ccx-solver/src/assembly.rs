@@ -38,10 +38,11 @@
 //! * Plasticity, contact and geometric stiffness are not assembled in this
 //!   wave; the API is the place where they will be added.
 
-use ccx_model::{Model, Step};
+use ccx_model::{Model, ModelIndex, Step};
 
+use crate::sparse::SymmetricPatternBuilder;
 use crate::{
-    DofMap, SolveError, SparseMatrix, element_dofs_per_node, element_mass, loads::assemble_loads,
+    DofMap, SolveError, SparseMatrix, element_dofs_per_node, loads::assemble_loads,
 };
 
 /// Global stiffness matrix and the bookkeeping needed by the drivers.
@@ -59,17 +60,33 @@ impl AssembledSystem {
     /// Assemble the global stiffness matrix of a model.
     pub fn assemble(model: &Model) -> Result<Self, SolveError> {
         let dofmap = DofMap::build(model);
-        let mut stiffness = SparseMatrix::with_capacity(dofmap.ndof, triplet_estimate(model));
+        let tables = ModelIndex::build(model);
         let mut solvable_elements = Vec::with_capacity(model.elements.len());
         let mut local = Vec::new();
         let mut dofs = Vec::new();
-        let sections = crate::elements::section_map(model);
+
+        // Pass 1: build the symmetric upper-triangle sparsity pattern from
+        // element connectivity (no value materialisation, no global sort).
+        let mut pattern = SymmetricPatternBuilder::new(dofmap.ndof);
+        for (index, element) in model.elements.iter().enumerate() {
+            let dofs_per_node = crate::elements::active_dofs_per_node(model, &dofmap, element);
+            if dofs_per_node == 0 || tables.section_of(index).is_none() {
+                continue;
+            }
+            if dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs) {
+                pattern.add_element(&dofs);
+            }
+        }
+        let mut stiffness = pattern.build();
+
+        // Pass 2: evaluate each element matrix and scatter it directly into
+        // the pre-built CSR upper triangle.
         for (index, element) in model.elements.iter().enumerate() {
             let dofs_per_node = crate::elements::active_dofs_per_node(model, &dofmap, element);
             if dofs_per_node == 0 {
                 continue;
             }
-            let Some(section) = sections[index] else {
+            let Some(section) = tables.section_of(index) else {
                 continue;
             };
             if !dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs) {
@@ -83,36 +100,27 @@ impl AssembledSystem {
                 continue;
             }
             let size = dofs.len();
-            if local.len() != size * size {
+            let stride = if local.len() == size * size {
+                size
+            } else if element.etype == ccx_model::ElementType::MASS
+                && dofs_per_node * element.nodes.len() == size
+            {
                 // A `MASS` element keeps its nominal 3x3 matrix when its node
-                // has fewer active dofs (axisymmetric `mass3`); the inactive
-                // rows/columns are simply not assembled.
-                if element.etype == ccx_model::ElementType::MASS
-                    && dofs_per_node * element.nodes.len() == size
-                {
-                    let nominal = local.len().isqrt();
-                    if nominal * nominal == local.len() && size < nominal {
-                        local = submatrix(&local, nominal, size);
-                    } else {
-                        continue;
-                    }
+                // has fewer active dofs (axisymmetric `mass3`); only the
+                // upper-left active block is assembled (no copy needed).
+                let nominal = local.len().isqrt();
+                if nominal * nominal == local.len() && size < nominal {
+                    nominal
                 } else {
                     continue;
                 }
-            }
-            // `SparseMatrix::add` stores only the upper triangle and expands
-            // both entries in `finish`, so walk `b >= a` once.
-            for (a, &dof_a) in dofs.iter().enumerate() {
-                for (b, &dof_b) in dofs.iter().enumerate().skip(a) {
-                    let value = local[a * size + b];
-                    if value != 0.0 {
-                        stiffness.add(dof_a, dof_b, value);
-                    }
-                }
-            }
+            } else {
+                continue;
+            };
+            stiffness.add_element_matrix(&dofs, &local, stride);
             solvable_elements.push(index);
         }
-        stiffness.finish();
+        let stiffness = stiffness.finish();
         Ok(Self {
             dofmap,
             stiffness,
@@ -129,38 +137,6 @@ impl AssembledSystem {
     }
 }
 
-/// Upper bound on the number of symmetric triplets the assembly will push.
-///
-/// Each element contributes at most `m(m+1)/2` upper-triangle entries for its
-/// `m` local dofs; the global matrix has fewer unique entries because
-/// neighbouring elements share dofs.  Pre-sizing with this bound removes all
-/// growth/copy of the triplet vector during assembly.
-fn triplet_estimate(model: &Model) -> usize {
-    let mut total = 0usize;
-    for element in &model.elements {
-        let dofs = element_dofs_per_node(model, element);
-        if dofs == 0 {
-            continue;
-        }
-        let m = element.nodes.len() * dofs;
-        total = total.saturating_add(m * (m + 1) / 2);
-    }
-    total
-}
-
-/// Upper-left `active x active` block of a row-major `nominal x nominal`
-/// matrix.  Used for `MASS`, whose local matrix is always 3x3 even when the
-/// node has only the two dofs of an axisymmetric model.
-fn submatrix(local: &[f64], nominal: usize, active: usize) -> Vec<f64> {
-    let mut out = vec![0.0; active * active];
-    for i in 0..active {
-        for j in 0..active {
-            out[i * active + j] = local[i * nominal + j];
-        }
-    }
-    out
-}
-
 /// Assemble the global stiffness matrix and the dof map of a model.
 pub fn assemble_stiffness(model: &Model) -> Result<AssembledSystem, SolveError> {
     AssembledSystem::assemble(model)
@@ -173,43 +149,51 @@ pub fn assemble_stiffness(model: &Model) -> Result<AssembledSystem, SolveError> 
 /// matrix; see the module documentation for the density policy.
 pub fn assemble_mass(model: &Model) -> Result<SparseMatrix, SolveError> {
     let dofmap = DofMap::build(model);
-    let mut mass = SparseMatrix::with_capacity(dofmap.ndof, triplet_estimate(model));
+    let tables = ModelIndex::build(model);
     let mut dofs = Vec::new();
+    let mut pattern = SymmetricPatternBuilder::new(dofmap.ndof);
+    for (index, element) in model.elements.iter().enumerate() {
+        let dofs_per_node = crate::elements::active_dofs_per_node(model, &dofmap, element);
+        if dofs_per_node == 0 || tables.section_of(index).is_none() {
+            continue;
+        }
+        if dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs) {
+            pattern.add_element(&dofs);
+        }
+    }
+    let mut mass = pattern.build();
     for (index, element) in model.elements.iter().enumerate() {
         let dofs_per_node = crate::elements::active_dofs_per_node(model, &dofmap, element);
         if dofs_per_node == 0 {
             continue;
         }
+        let Some(section_index) = tables.section_of(index) else {
+            continue;
+        };
         if !dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs) {
             continue;
         }
-        let Ok(mut mass_local) = element_mass(model, index) else {
+        let Ok(mass_local) =
+            crate::elements::element_mass_with_section(model, index, section_index)
+        else {
             continue;
         };
         let size = dofs.len();
-        if mass_local.len() != size * size {
-            if element.etype == ccx_model::ElementType::MASS {
-                let nominal = mass_local.len().isqrt();
-                if nominal * nominal == mass_local.len() && size < nominal {
-                    mass_local = submatrix(&mass_local, nominal, size);
-                } else {
-                    continue;
-                }
+        let stride = if mass_local.len() == size * size {
+            size
+        } else if element.etype == ccx_model::ElementType::MASS {
+            let nominal = mass_local.len().isqrt();
+            if nominal * nominal == mass_local.len() && size < nominal {
+                nominal
             } else {
                 continue;
             }
-        }
-        for (a, &dof_a) in dofs.iter().enumerate() {
-            for (b, &dof_b) in dofs.iter().enumerate().skip(a) {
-                let value = mass_local[a * size + b];
-                if value != 0.0 {
-                    mass.add(dof_a, dof_b, value);
-                }
-            }
-        }
+        } else {
+            continue;
+        };
+        mass.add_element_matrix(&dofs, &mass_local, stride);
     }
-    mass.finish();
-    Ok(mass)
+    Ok(mass.finish())
 }
 
 /// Assemble the global damping matrix of the discrete dashpot elements.
@@ -219,35 +203,49 @@ pub fn assemble_mass(model: &Model) -> Result<SparseMatrix, SolveError> {
 /// independent matrix (`../src/mafilldm.f`, `dashdamp.f`).
 pub fn assemble_damping(model: &Model) -> Result<SparseMatrix, SolveError> {
     let dofmap = DofMap::build(model);
-    let mut damping = SparseMatrix::with_capacity(dofmap.ndof, triplet_estimate(model));
+    let tables = ModelIndex::build(model);
+    let mut damping = SymmetricPatternBuilder::new(dofmap.ndof);
     let mut dofs = Vec::new();
+    for (index, element) in model.elements.iter().enumerate() {
+        if element.etype != ccx_model::ElementType::DASHPOTA
+            || tables.section_of(index).is_none()
+        {
+            continue;
+        }
+        let dofs_per_node = element_dofs_per_node(model, element);
+        if dofs_per_node == 0
+            || !dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs)
+        {
+            continue;
+        }
+        damping.add_element(&dofs);
+    }
+    let mut damping = damping.build();
     for (index, element) in model.elements.iter().enumerate() {
         if element.etype != ccx_model::ElementType::DASHPOTA {
             continue;
         }
+        let Some(section_index) = tables.section_of(index) else {
+            continue;
+        };
         let dofs_per_node = element_dofs_per_node(model, element);
-        if dofs_per_node == 0 || !dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs)
+        if dofs_per_node == 0
+            || !dofmap.element_dofs_into(&element.nodes, dofs_per_node, &mut dofs)
         {
             continue;
         }
-        let Ok(local) = crate::elements::element_damping(model, index) else {
+        let Ok(local) =
+            crate::elements::element_damping_with_section(model, index, section_index)
+        else {
             continue;
         };
         let size = dofs.len();
         if local.len() != size * size {
             continue;
         }
-        for (a, &dof_a) in dofs.iter().enumerate() {
-            for (b, &dof_b) in dofs.iter().enumerate().skip(a) {
-                let value = local[a * size + b];
-                if value != 0.0 {
-                    damping.add(dof_a, dof_b, value);
-                }
-            }
-        }
+        damping.add_element_matrix(&dofs, &local, size);
     }
-    damping.finish();
-    Ok(damping)
+    Ok(damping.finish())
 }
 
 /// Assemble the internal force vector `K u` of a model.

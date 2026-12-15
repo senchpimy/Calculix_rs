@@ -53,7 +53,9 @@
 //!   port extension provided for smoothing.
 
 use ccx_fem::{quad, quadrature, shape::ShapeKind, tri};
-use ccx_model::{ElementFamily, ElementResult, ElementType, Model, Section, StepResult};
+use ccx_model::{
+    ElementFamily, ElementResult, ElementType, Model, ModelIndex, Section, StepResult,
+};
 
 use crate::error::IoError;
 
@@ -181,6 +183,7 @@ pub fn nodal_field_on_mesh(
     if model.nodes.is_empty() || model.elements.is_empty() {
         return Err(IoError::EmptyModel);
     }
+    let tables = ModelIndex::build(model);
     let mut sums = vec![[0.0; 6]; mesh.nodes.len()];
     let mut counts = vec![0usize; mesh.nodes.len()];
 
@@ -221,9 +224,8 @@ pub fn nodal_field_on_mesh(
             // Each block belongs to the brick of that layer, exactly as
             // `gen3dfrom2d.f`/`extrapolate.f` sees them.
             if element.etype.family() == ElementFamily::Shell
-                && let Some(Section::Shell { layers, .. }) = model
-                    .section_of(element_result.element)
-                    .map(|index| &model.sections[index])
+                && let Some(Section::Shell { layers, .. }) =
+                    tables.section(model, element_result.element)
                 && layers.len() > 1
             {
                 let per_layer = ccx_shell::points_per_layer(&element.etype);

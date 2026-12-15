@@ -2888,9 +2888,176 @@ pub struct Model {
     pub restart_read: Option<RestartOptions>,
 }
 
+/// Precomputed per-element lookup tables for repeated model queries.
+///
+/// [`Model::section_of`] and [`Model::material_of`] scan every section's
+/// element list on each call (`O(sections · elements)` in the worst case).
+/// Writers, the CLI and the solver need these lookups for every element, so
+/// they build this table once instead.  The table is an independent snapshot:
+/// rebuild it if the model's sections or elements are modified afterwards.
+#[derive(Debug, Clone, Default)]
+pub struct ModelIndex {
+    section: Vec<Option<usize>>,
+    material: Vec<Option<usize>>,
+    nodal_thickness: Vec<Option<[f64; 2]>>,
+    three_dimensional: bool,
+    axisymmetric: bool,
+    expandable_1d2d: bool,
+    beamshell: bool,
+    composite_shell: bool,
+}
+
+impl ModelIndex {
+    /// Build the lookup tables of `model` in one pass over its elements.
+    pub fn build(model: &Model) -> Self {
+        let mut section = vec![None; model.elements.len()];
+        for (section_index, value) in model.sections.iter().enumerate() {
+            for &element in value.elements() {
+                if let Some(slot) = section.get_mut(element)
+                    && slot.is_none()
+                {
+                    *slot = Some(section_index);
+                }
+            }
+        }
+        let material = section
+            .iter()
+            .map(|slot| slot.map(|index| model.sections[index].material()))
+            .collect();
+        let mut nodal_thickness = vec![None; model.nodes.len()];
+        for &(node, thickness) in &model.nodal_thickness {
+            if let Some(slot) = nodal_thickness.get_mut(node)
+                && slot.is_none()
+            {
+                *slot = Some(thickness);
+            }
+        }
+        let mut three_dimensional = false;
+        let mut axisymmetric = false;
+        let mut expandable_1d2d = false;
+        let mut beamshell = false;
+        for element in &model.elements {
+            let family = element.etype.family();
+            three_dimensional |= match family {
+                ElementFamily::Solid3D
+                | ElementFamily::Shell
+                | ElementFamily::Beam
+                | ElementFamily::Membrane
+                | ElementFamily::Fluid => true,
+                ElementFamily::Truss => {
+                    matches!(element.etype, ElementType::T3D2 | ElementType::T3D3)
+                }
+                ElementFamily::PlaneStress
+                | ElementFamily::PlaneStrain
+                | ElementFamily::Axisymmetric
+                | ElementFamily::Point => false,
+            };
+            axisymmetric |= matches!(family, ElementFamily::Axisymmetric);
+            expandable_1d2d |= matches!(
+                family,
+                ElementFamily::PlaneStress
+                    | ElementFamily::PlaneStrain
+                    | ElementFamily::Axisymmetric
+                    | ElementFamily::Membrane
+                    | ElementFamily::Truss
+                    | ElementFamily::Beam
+                    | ElementFamily::Shell
+            );
+            beamshell |= matches!(
+                element.etype,
+                ElementType::S3
+                    | ElementType::S4
+                    | ElementType::S4R
+                    | ElementType::S6
+                    | ElementType::S8
+                    | ElementType::S8R
+                    | ElementType::B21
+                    | ElementType::B22
+                    | ElementType::B31
+                    | ElementType::B32
+                    | ElementType::B31R
+                    | ElementType::B32R
+            );
+        }
+        let composite_shell = section.iter().any(|slot| {
+            slot.is_some_and(|index| {
+                matches!(&model.sections[index], Section::Shell { layers, .. } if layers.len() > 1)
+            })
+        });
+        Self {
+            section,
+            material,
+            nodal_thickness,
+            three_dimensional,
+            axisymmetric,
+            expandable_1d2d,
+            beamshell,
+            composite_shell,
+        }
+    }
+
+    /// Section assigned to `element` (first section wins, like
+    /// [`Model::section_of`]).
+    pub fn section_of(&self, element: usize) -> Option<usize> {
+        self.section.get(element).copied().flatten()
+    }
+
+    /// Material index assigned to `element`.
+    pub fn material_of(&self, element: usize) -> Option<usize> {
+        self.material.get(element).copied().flatten()
+    }
+
+    /// Resolved section of `element`.
+    pub fn section<'a>(&self, model: &'a Model, element: usize) -> Option<&'a Section> {
+        self.section_of(element)
+            .and_then(|index| model.sections.get(index))
+    }
+
+    /// Resolved material of `element`.
+    pub fn material<'a>(&self, model: &'a Model, element: usize) -> Option<&'a Material> {
+        self.material_of(element)
+            .and_then(|index| model.materials.get(index))
+    }
+
+    /// `*NODAL THICKNESS` of `node` (`None` when absent).
+    pub fn nodal_thickness_of(&self, node: usize) -> Option<[f64; 2]> {
+        self.nodal_thickness.get(node).copied().flatten()
+    }
+
+    /// Same result as [`Model::is_three_dimensional`], precomputed.
+    pub fn is_three_dimensional(&self) -> bool {
+        self.three_dimensional
+    }
+
+    /// True when any element is axisymmetric (`iaxial = 180`).
+    pub fn has_axisymmetric(&self) -> bool {
+        self.axisymmetric
+    }
+
+    /// True when any element is a 1-D/2-D element expanded for FRD output.
+    pub fn has_expandable_1d2d(&self) -> bool {
+        self.expandable_1d2d
+    }
+
+    /// True when the model has shell or beam elements for the FRD default.
+    pub fn has_beamshell(&self) -> bool {
+        self.beamshell
+    }
+
+    /// True when any element uses a composite shell section.
+    pub fn has_composite_shell(&self) -> bool {
+        self.composite_shell
+    }
+}
+
 impl Model {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Build the precomputed lookup tables for repeated queries.
+    pub fn index(&self) -> ModelIndex {
+        ModelIndex::build(self)
     }
 
     pub fn add_node(&mut self, id: i32, x: [f64; 3]) -> Result<usize, ModelError> {
@@ -3321,6 +3488,71 @@ mod tests {
         // A missing index that is not the sentinel is still an error.
         model.elements[0].nodes[1] = 7;
         assert!(matches!(model.validate(), Err(ModelError::UnknownNode(0))));
+    }
+
+    #[test]
+    fn model_index_matches_section_material_and_flags() {
+        let mut model = Model::new();
+        model.add_node(1, [0.0, 0.0, 0.0]).unwrap();
+        model.add_node(2, [1.0, 0.0, 0.0]).unwrap();
+        model.add_node(3, [1.0, 1.0, 0.0]).unwrap();
+        model
+            .add_element(1, ElementType::S3, vec![0, 1, 2])
+            .unwrap();
+        model
+            .add_element(2, ElementType::S3, vec![0, 1, 2])
+            .unwrap();
+        model.materials.push(Material {
+            name: "A".into(),
+            ..Material::default()
+        });
+        model.materials.push(Material {
+            name: "B".into(),
+            ..Material::default()
+        });
+        model.sections.push(Section::Solid {
+            elements: vec![0],
+            material: 0,
+            orientation: None,
+            thickness: None,
+        });
+        model.sections.push(Section::Shell {
+            elements: vec![0, 1],
+            material: 1,
+            orientation: None,
+            thickness: 1.0,
+            offset: 0.0,
+            nodal_thickness: false,
+            layers: vec![
+                ShellLayer {
+                    thickness: 0.5,
+                    material: 0,
+                    orientation: None,
+                },
+                ShellLayer {
+                    thickness: 0.5,
+                    material: 1,
+                    orientation: None,
+                },
+            ],
+        });
+        model.nodal_thickness.push((1, [0.25, 0.5]));
+        let index = model.index();
+        assert_eq!(index.section_of(0), Some(0));
+        assert_eq!(index.section_of(1), Some(1));
+        assert_eq!(index.material_of(0), Some(0));
+        assert_eq!(index.material_of(1), Some(1));
+        assert_eq!(index.material_of(2), None);
+        assert_eq!(index.nodal_thickness_of(1), Some([0.25, 0.5]));
+        assert!(index.is_three_dimensional());
+        assert!(!index.has_axisymmetric());
+        assert!(index.has_expandable_1d2d());
+        assert!(index.has_beamshell());
+        assert!(index.has_composite_shell());
+        for element in 0..3 {
+            assert_eq!(index.section_of(element), model.section_of(element));
+            assert_eq!(index.material_of(element), model.material_of(element));
+        }
     }
 
     #[test]
