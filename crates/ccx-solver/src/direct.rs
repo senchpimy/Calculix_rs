@@ -38,6 +38,8 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Barrier, Mutex, RwLock};
 
 use crate::{SolveError, sparse::SparseMatrix};
 
@@ -269,15 +271,23 @@ pub fn nested_dissection(n: usize, adjacency: &[Vec<usize>]) -> Vec<usize> {
                 self.order.extend_from_slice(nodes);
                 return;
             }
-            let middle = levels.len() / 2;
+            // Prefer the smallest separator level in the middle range while
+            // keeping both sides reasonably balanced.
+            let total = covered;
+            let mut prefix = 0usize;
+            let mut middle = levels.len() / 2;
+            let mut best_size = usize::MAX;
+            for index in 1..levels.len() {
+                prefix += levels[index - 1].len();
+                let right = total - prefix - levels[index].len();
+                if prefix.max(right) * 4 <= total * 3 && levels[index].len() < best_size {
+                    best_size = levels[index].len();
+                    middle = index;
+                }
+            }
             let left: Vec<usize> = levels[..middle].iter().flatten().copied().collect();
             let right: Vec<usize> = levels[middle + 1..].iter().flatten().copied().collect();
             let separator = std::mem::take(&mut levels[middle]);
-            // Order both sides first and then the separator graph itself.
-            // The separator of a 3-D mesh is a 2-D surface; leaving it in BFS
-            // order creates a large, badly ordered block that dominates the
-            // fill of the factorisation.  Recursing into it applies the same
-            // nested dissection to that surface.
             self.dissect(&left);
             self.dissect(&right);
             self.dissect(&separator);
@@ -463,8 +473,8 @@ impl Factorization {
             parent[k] = usize::MAX;
             flag[k] = k;
             lnz[k] = 0;
-            for p in ap[k]..ap[k + 1] {
-                let mut i = ai[p];
+            for &entry in &ai[ap[k]..ap[k + 1]] {
+                let mut i = entry;
                 if i < k {
                     while flag[i] != k {
                         if parent[i] == usize::MAX {
@@ -488,20 +498,265 @@ impl Factorization {
         let mut l_values = vec![0.0f64; l_nnz];
         lnz.fill(0);
 
-        // Numerical LDL^T (Tim Davis' concise sparse LDL algorithm).  Only
-        // one copy of L is stored, and the pattern stack is driven by the
-        // elimination tree instead of row/column duplicate lists.
-        let mut pivots = vec![0.0f64; n];
-        let mut y = vec![0.0f64; n];
+        // Symbolic fill pattern of L: every `(k, i)` whose elimination-tree
+        // path reaches k is an entry L(k, i).  Building it once in sorted row
+        // order lets the numerical phase update contiguous row runs with a
+        // vectorisable slice loop instead of a scatter per entry.
         let mut pattern = vec![0usize; n];
         let mut stack = vec![0usize; n];
+        let mut fill_counts = vec![0usize; n];
         flag.fill(usize::MAX);
         for k in 0..n {
             flag[k] = k;
             let mut top = n;
-            for p in ap[k]..ap[k + 1] {
-                let i = ai[p];
-                y[i] += ax[p];
+            for &i in &ai[ap[k]..ap[k + 1]] {
+                let mut node = i;
+                let mut len = 0usize;
+                while flag[node] != k {
+                    stack[len] = node;
+                    len += 1;
+                    flag[node] = k;
+                    node = parent[node];
+                }
+                while len > 0 {
+                    len -= 1;
+                    top -= 1;
+                    pattern[top] = stack[len];
+                }
+            }
+            for &i in &pattern[top..n] {
+                let slot = l_indptr[i] + fill_counts[i];
+                l_indices[slot] = k as u32;
+                fill_counts[i] += 1;
+            }
+        }
+
+        // Compress each column of L into contiguous row runs.  Most entries
+        // of a sparse 3-D factor are consecutive rows, so the numerical
+        // update becomes a contiguous slice FMA for each run.
+        let mut run_ptr = Vec::with_capacity(n + 1);
+        let mut run_starts: Vec<u32> = Vec::new();
+        let mut run_ends: Vec<u32> = Vec::new();
+        run_ptr.push(0);
+        for i in 0..n {
+            let col_start = l_indptr[i];
+            let col_end = l_indptr[i + 1];
+            if col_start == col_end {
+                run_ptr.push(run_starts.len());
+                continue;
+            }
+            let mut run_start = col_start;
+            for index in (col_start + 1)..col_end {
+                if l_indices[index] != l_indices[index - 1] + 1 {
+                    run_starts.push(run_start as u32);
+                    run_ends.push(index as u32);
+                    run_start = index;
+                }
+            }
+            run_starts.push(run_start as u32);
+            run_ends.push(col_end as u32);
+            run_ptr.push(run_starts.len());
+        }
+
+        // Parallel numerical LDL^T for large factors.  Columns are grouped by
+        // elimination-tree height: columns at the same height have disjoint
+        // descendant subtrees, so they read only already-factored columns and
+        // write only their own row entries.  Workers return those entries and
+        // the main thread merges them into the shared columns between levels.
+        let threads = if n >= 20_000 {
+            std::thread::available_parallelism()
+                .map(|value| value.get())
+                .unwrap_or(1)
+                .min(8)
+        } else {
+            1
+        };
+        if threads > 1 {
+            let mut height = vec![0u32; n];
+            for i in 0..n {
+                let p = parent[i];
+                if p != usize::MAX && height[i] + 1 > height[p] {
+                    height[p] = height[i] + 1;
+                }
+            }
+            let max_height = height.iter().copied().max().unwrap_or(0) as usize;
+            let mut levels: Vec<Vec<usize>> = vec![Vec::new(); max_height + 1];
+            for i in 0..n {
+                levels[height[i] as usize].push(i);
+            }
+            struct NumericState {
+                values: Vec<f64>,
+                counts: Vec<u32>,
+                pivots: Vec<f64>,
+            }
+            let state = RwLock::new(NumericState {
+                values: l_values,
+                counts: vec![0u32; n],
+                pivots: vec![0.0f64; n],
+            });
+            type WorkerOutput = (Vec<(u32, f64)>, Vec<(u32, f64)>);
+            let outputs: Vec<Mutex<WorkerOutput>> = (0..threads)
+                .map(|_| Mutex::new((Vec::new(), Vec::new())))
+                .collect();
+            let barrier = Barrier::new(threads + 1);
+            let task_index = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let failed_dof = AtomicUsize::new(0);
+            let run_ptr_ref = &run_ptr;
+            let run_starts_ref = &run_starts;
+            let run_ends_ref = &run_ends;
+            let l_indptr_ref = &l_indptr;
+            let l_indices_ref = &l_indices;
+            let parent_ref = &parent;
+            let ap_ref = &ap;
+            let ai_ref = &ai;
+            let ax_ref = &ax;
+            let diagonal_ref = &diagonal;
+            let perm_ref = &perm;
+            let levels_ref = &levels;
+            let state_ref = &state;
+            let outputs_ref = &outputs;
+            let barrier_ref = &barrier;
+            let task_index_ref = &task_index;
+            let failed_ref = &failed;
+            let failed_dof_ref = &failed_dof;
+            std::thread::scope(|scope| {
+                for output_slot in outputs_ref.iter() {
+                    scope.spawn(move || {
+                        let mut y = vec![0.0f64; n];
+                        let mut flag = vec![usize::MAX; n];
+                        let mut pattern = vec![0usize; n];
+                        let mut stack = vec![0usize; n];
+                        let mut entries = Vec::new();
+                        let mut pivots = Vec::new();
+                        for tasks in levels_ref {
+                            barrier_ref.wait();
+                            entries.clear();
+                            pivots.clear();
+                            loop {
+                                let index = task_index_ref.fetch_add(1, Ordering::Relaxed);
+                                if index >= tasks.len() {
+                                    break;
+                                }
+                                let k = tasks[index];
+                                flag[k] = k;
+                                let mut top = n;
+                                for (&i, &value) in ai_ref[ap_ref[k]..ap_ref[k + 1]]
+                                    .iter()
+                                    .zip(&ax_ref[ap_ref[k]..ap_ref[k + 1]])
+                                {
+                                    y[i] += value;
+                                    let mut len = 0usize;
+                                    let mut node = i;
+                                    while flag[node] != k {
+                                        stack[len] = node;
+                                        len += 1;
+                                        flag[node] = k;
+                                        node = parent_ref[node];
+                                    }
+                                    while len > 0 {
+                                        len -= 1;
+                                        top -= 1;
+                                        pattern[top] = stack[len];
+                                    }
+                                }
+                                let guard = state_ref.read().unwrap();
+                                let mut d_k = diagonal_ref[perm_ref[k]] + shift;
+                                for &i in &pattern[top..n] {
+                                    let yi = y[i];
+                                    y[i] = 0.0;
+                                    let count = guard.counts[i] as usize;
+                                    if count > 0 {
+                                        let limit = l_indptr_ref[i] + count;
+                                        let values = &guard.values;
+                                        for seg in run_ptr_ref[i]..run_ptr_ref[i + 1] {
+                                            let run_start = run_starts_ref[seg] as usize;
+                                            if run_start >= limit {
+                                                break;
+                                            }
+                                            let run_end =
+                                                (run_ends_ref[seg] as usize).min(limit);
+                                            let row0 = l_indices_ref[run_start] as usize;
+                                            let len = run_end - run_start;
+                                            let vals = &values[run_start..run_end];
+                                            for (slot, value) in
+                                                y[row0..row0 + len].iter_mut().zip(vals)
+                                            {
+                                                *slot -= *value * yi;
+                                            }
+                                        }
+                                    }
+                                    let l_ki = yi / guard.pivots[i];
+                                    d_k -= l_ki * yi;
+                                    entries.push((i as u32, l_ki));
+                                }
+                                drop(guard);
+                                if !d_k.is_finite() || d_k <= threshold {
+                                    failed_ref.store(true, Ordering::Relaxed);
+                                    failed_dof_ref.store(perm_ref[k], Ordering::Relaxed);
+                                    d_k = 1.0;
+                                }
+                                pivots.push((k as u32, d_k));
+                            }
+                            if !entries.is_empty() || !pivots.is_empty() {
+                                let mut output = output_slot.lock().unwrap();
+                                output.0.extend_from_slice(&entries);
+                                output.1.extend_from_slice(&pivots);
+                            }
+                            barrier_ref.wait();
+                        }
+                    });
+                }
+                for _ in levels.iter() {
+                    task_index.store(0, Ordering::Relaxed);
+                    barrier.wait();
+                    barrier.wait();
+                    let mut guard = state.write().unwrap();
+                    for output in outputs_ref {
+                        let mut output = output.lock().unwrap();
+                        for &(k, pivot) in &output.1 {
+                            guard.pivots[k as usize] = pivot;
+                        }
+                        for &(i, value) in &output.0 {
+                            let count = guard.counts[i as usize] as usize;
+                            let slot = l_indptr_ref[i as usize] + count;
+                            guard.values[slot] = value;
+                            guard.counts[i as usize] = (count + 1) as u32;
+                        }
+                        output.0.clear();
+                        output.1.clear();
+                    }
+                }
+            });
+            if failed.load(Ordering::Relaxed) {
+                return Err(SolveError::Singular {
+                    dof: failed_dof.load(Ordering::Relaxed),
+                });
+            }
+            let state = state.into_inner().unwrap();
+            return Ok(Self {
+                n,
+                perm,
+                l_indptr,
+                l_indices,
+                l_values: state.values,
+                pivots: state.pivots,
+            });
+        }
+
+        // Numerical LDL^T (Tim Davis' concise sparse LDL algorithm).
+        let mut pivots = vec![0.0f64; n];
+        let mut y = vec![0.0f64; n];
+        lnz.fill(0);
+        flag.fill(usize::MAX);
+        for k in 0..n {
+            flag[k] = k;
+            let mut top = n;
+            for (&i, &value) in ai[ap[k]..ap[k + 1]]
+                .iter()
+                .zip(&ax[ap[k]..ap[k + 1]])
+            {
+                y[i] += value;
                 let mut len = 0usize;
                 let mut node = i;
                 while flag[node] != k {
@@ -517,23 +772,31 @@ impl Factorization {
                 }
             }
             pivots[k] = diagonal[perm[k]] + shift;
-            for index in top..n {
-                let i = pattern[index];
+            for &i in &pattern[top..n] {
                 let yi = y[i];
                 y[i] = 0.0;
-                let start = l_indptr[i];
-                let end = start + lnz[i];
-                for (&row, &value) in l_indices[start..end]
-                    .iter()
-                    .zip(&l_values[start..end])
-                {
-                    y[row as usize] -= value * yi;
+                let count = lnz[i];
+                if count > 0 {
+                    let limit = l_indptr[i] + count;
+                    for seg in run_ptr[i]..run_ptr[i + 1] {
+                        let run_start = run_starts[seg] as usize;
+                        if run_start >= limit {
+                            break;
+                        }
+                        let run_end = (run_ends[seg] as usize).min(limit);
+                        let row0 = l_indices[run_start] as usize;
+                        let len = run_end - run_start;
+                        let values = &l_values[run_start..run_end];
+                        for (slot, value) in y[row0..row0 + len].iter_mut().zip(values) {
+                            *slot -= *value * yi;
+                        }
+                    }
                 }
                 let l_ki = yi / pivots[i];
                 pivots[k] -= l_ki * yi;
-                l_indices[end] = k as u32;
-                l_values[end] = l_ki;
-                lnz[i] += 1;
+                let slot = l_indptr[i] + count;
+                l_values[slot] = l_ki;
+                lnz[i] = count + 1;
             }
             if !pivots[k].is_finite() || pivots[k] <= threshold {
                 return Err(SolveError::Singular { dof: perm[k] });

@@ -2279,8 +2279,7 @@ impl<'a> NonlinearProblem<'a> {
                 };
                 b_matrix_into(element, shape, &dndx, &f, &mut b_buf);
                 let b = &b_buf[..6 * n];
-                for row in 0..6 {
-                    let value = response.stress[row];
+                for (row, &value) in response.stress.iter().enumerate() {
                     if value == 0.0 {
                         continue;
                     }

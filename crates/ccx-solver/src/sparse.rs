@@ -9,6 +9,243 @@
 //! full (both-triangle) representation.
 
 
+/// Lower-triangular symmetric matrix storage used by the CG kernel.
+///
+/// The matrix is symmetric, so storing only the strict lower triangle plus
+/// the diagonal halves the memory traffic of each matrix-vector product.
+pub struct LowerSymmetric {
+    n: usize,
+    row_ptr: Vec<usize>,
+    /// Strict lower column indices (`< row`), sorted ascending per row.
+    columns: Vec<u32>,
+    values: Vec<f64>,
+    diagonal: Vec<f64>,
+}
+
+impl LowerSymmetric {
+    /// Extract the lower triangle of a finished symmetric matrix.
+    pub fn from_matrix(matrix: &SparseMatrix) -> Self {
+        let n = matrix.n();
+        let (indptr, indices, values) = matrix.csr();
+        let mut counts = vec![0usize; n];
+        let mut diagonal = vec![0.0f64; n];
+        for i in 0..n {
+            let start = indptr[i];
+            let end = indptr[i + 1];
+            for k in start..end {
+                let j = indices[k];
+                if j < i {
+                    counts[i] += 1;
+                } else if j == i {
+                    diagonal[i] = values[k];
+                }
+            }
+        }
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        row_ptr.push(0);
+        let mut total = 0usize;
+        for &count in &counts {
+            total += count;
+            row_ptr.push(total);
+        }
+        let mut columns = vec![0u32; total];
+        let mut lower_values = vec![0.0f64; total];
+        for i in 0..n {
+            let mut slot = row_ptr[i];
+            let start = indptr[i];
+            let end = indptr[i + 1];
+            for k in start..end {
+                let j = indices[k];
+                if j < i {
+                    columns[slot] = j as u32;
+                    lower_values[slot] = values[k];
+                    slot += 1;
+                }
+            }
+        }
+        Self {
+            n,
+            row_ptr,
+            columns,
+            values: lower_values,
+            diagonal,
+        }
+    }
+
+    /// Diagonal entries of the matrix.
+    pub fn diagonal(&self) -> Vec<f64> {
+        self.diagonal.clone()
+    }
+
+    /// Matrix-vector product `y = A x` from the lower triangle.
+    pub fn mul_into(&self, x: &[f64], y: &mut [f64]) {
+        let n = self.n;
+        if x.len() < n || y.len() < n {
+            return;
+        }
+        y[..n].fill(0.0);
+        for i in 0..n {
+            let xi = x[i];
+            let mut sum = self.diagonal[i] * xi;
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            for k in start..end {
+                let j = self.columns[k] as usize;
+                let value = self.values[k];
+                sum += value * x[j];
+                y[j] += value * xi;
+            }
+            y[i] += sum;
+        }
+    }
+}
+
+/// A symmetric preconditioner applying `M^-1 r -> z`.
+pub trait Preconditioner {
+    fn apply_into(&self, r: &[f64], z: &mut [f64]);
+}
+
+/// Zero-fill incomplete Cholesky preconditioner for symmetric CSR matrices.
+///
+/// The sparsity pattern of the lower-triangular factor is the lower triangle
+/// of `A` itself (no fill outside that pattern).  This is a much stronger
+/// preconditioner than Jacobi for large 3-D elasticity systems while costing
+/// only one triangular sweep in each direction per CG iteration.
+pub struct IncompleteCholesky {
+    n: usize,
+    row_ptr: Vec<usize>,
+    columns: Vec<u32>,
+    /// Strictly lower-triangular values of `L`.
+    values: Vec<f64>,
+    diagonal: Vec<f64>,
+}
+
+impl Preconditioner for IncompleteCholesky {
+    fn apply_into(&self, r: &[f64], z: &mut [f64]) {
+        IncompleteCholesky::apply_into(self, r, z);
+    }
+}
+
+impl IncompleteCholesky {
+    /// Build `L` from the lower triangle of a finished symmetric matrix.
+    /// Returns `None` if a non-positive pivot is encountered.
+    pub fn build(matrix: &SparseMatrix) -> Option<Self> {
+        let n = matrix.n();
+        let (indptr, indices, values) = matrix.csr();
+        if indptr.len() < n + 1 {
+            return None;
+        }
+        let mut counts = vec![0usize; n];
+        let mut diagonal = vec![0.0f64; n];
+        for i in 0..n {
+            let start = indptr[i];
+            let end = indptr[i + 1];
+            for k in start..end {
+                let j = indices[k];
+                if j < i {
+                    counts[i] += 1;
+                } else if j == i {
+                    diagonal[i] = values[k];
+                }
+            }
+        }
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        row_ptr.push(0);
+        let mut total = 0usize;
+        for &count in &counts {
+            total += count;
+            row_ptr.push(total);
+        }
+        let mut columns = vec![0u32; total];
+        let mut l_values = vec![0.0f64; total];
+        for i in 0..n {
+            let mut slot = row_ptr[i];
+            let start = indptr[i];
+            let end = indptr[i + 1];
+            for k in start..end {
+                let j = indices[k];
+                if j < i {
+                    columns[slot] = j as u32;
+                    l_values[slot] = values[k];
+                    slot += 1;
+                }
+            }
+        }
+        let mut l_diagonal = vec![0.0f64; n];
+        for i in 0..n {
+            let start = row_ptr[i];
+            let end = row_ptr[i + 1];
+            let mut d = diagonal[i];
+            let len = end - start;
+            let cols = &columns[start..end];
+            for p in 0..len {
+                let j = cols[p] as usize;
+                let l_ij = l_values[start + p] / l_diagonal[j];
+                l_values[start + p] = l_ij;
+                d -= l_ij * l_ij;
+                if !d.is_finite() {
+                    return None;
+                }
+                for q in (p + 1)..len {
+                    let m = cols[q] as usize;
+                    let rs = row_ptr[m];
+                    let re = row_ptr[m + 1];
+                    if let Ok(pos) = columns[rs..re].binary_search(&(j as u32)) {
+                        let l_mj = l_values[rs + pos];
+                        l_values[start + q] -= l_ij * l_mj;
+                    }
+                }
+            }
+            if !d.is_finite() || d <= 0.0 {
+                return None;
+            }
+            l_diagonal[i] = d.sqrt();
+        }
+        Some(Self {
+            n,
+            row_ptr,
+            columns,
+            values: l_values,
+            diagonal: l_diagonal,
+        })
+    }
+
+    /// Apply `M^-1 = L^-T L^-1` to `r`, writing the result into `z`.
+    pub fn apply_into(&self, r: &[f64], z: &mut [f64]) {
+        let n = self.n;
+        if z.len() < n || r.len() < n {
+            return;
+        }
+        z[..n].copy_from_slice(&r[..n]);
+        // Forward substitution L y = r.
+        for i in 0..n {
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            let mut sum = z[i];
+            for (&column, &value) in self.columns[start..end]
+                .iter()
+                .zip(&self.values[start..end])
+            {
+                sum -= value * z[column as usize];
+            }
+            z[i] = sum / self.diagonal[i];
+        }
+        // Backward substitution L^T x = y, scattering into earlier rows.
+        for i in (0..n).rev() {
+            let zi = z[i] / self.diagonal[i];
+            z[i] = zi;
+            let start = self.row_ptr[i];
+            let end = self.row_ptr[i + 1];
+            for (&column, &value) in self.columns[start..end]
+                .iter()
+                .zip(&self.values[start..end])
+            {
+                z[column as usize] -= value * zi;
+            }
+        }
+    }
+}
+
 /// Sparse upper-triangle pattern builder for finite-element assembly.
 ///
 /// Callers add element dof lists once; [`SymmetricPatternBuilder::build`]
@@ -521,6 +758,46 @@ impl SparseMatrix {
         self.values = values;
     }
 
+    /// Matrix-vector product `y = A x` using a caller-owned result buffer.
+    ///
+    /// This is the hot CG kernel: iterating the CSR index/value slices directly
+    /// avoids the per-entry iterator overhead and repeated bounds checks of
+    /// the generic [`SparseMatrix::row`] iterator.
+    pub fn mul_into(&self, x: &[f64], y: &mut [f64]) {
+        let n = self.n;
+        if y.len() < n {
+            return;
+        }
+        if x.len() >= n {
+            let x = &x[..n];
+            for i in 0..n {
+                let start = self.indptr[i];
+                let end = self.indptr[i + 1];
+                let indices = &self.indices[start..end];
+                let values = &self.values[start..end];
+                let mut sum = 0.0;
+                for k in 0..indices.len() {
+                    sum += values[k] * x[indices[k]];
+                }
+                y[i] = sum;
+            }
+        } else {
+            for i in 0..n {
+                let start = self.indptr[i];
+                let end = self.indptr[i + 1];
+                let indices = &self.indices[start..end];
+                let values = &self.values[start..end];
+                let mut sum = 0.0;
+                for k in 0..indices.len() {
+                    if let Some(xj) = x.get(indices[k]) {
+                        sum += values[k] * xj;
+                    }
+                }
+                y[i] = sum;
+            }
+        }
+    }
+
     /// Matrix-vector product `y = A x`.
     ///
     /// # Panics
@@ -528,15 +805,7 @@ impl SparseMatrix {
     /// of ad-hoc length checks.
     pub fn mul(&self, x: &[f64]) -> Vec<f64> {
         let mut y = vec![0.0; self.n];
-        for (i, yi) in y.iter_mut().enumerate() {
-            let mut sum = 0.0;
-            for (j, v) in self.row(i) {
-                if let Some(xj) = x.get(j) {
-                    sum += v * xj;
-                }
-            }
-            *yi = sum;
-        }
+        self.mul_into(x, &mut y);
         y
     }
 
@@ -681,7 +950,6 @@ mod tests {
             }
         }
         let csr = csr.finish();
-        let mut triplets = triplets;
         triplets.finish();
         assert_eq!(csr.nnz(), triplets.nnz());
         assert_eq!(csr.csr(), triplets.csr());

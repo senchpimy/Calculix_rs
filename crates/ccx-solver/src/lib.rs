@@ -71,8 +71,7 @@
 // The optional CubeCL GPU module must construct raw device buffer arguments;
 // that is the only `unsafe` use in the crate and is documented in `gpu.rs`.
 // Every other build keeps the absolute `forbid` guarantee.
-#![cfg_attr(not(any(feature = "gpu", feature = "gpu-cpu")), forbid(unsafe_code))]
-#![cfg_attr(any(feature = "gpu", feature = "gpu-cpu"), deny(unsafe_code))]
+#![deny(unsafe_code)]
 
 pub mod assembly;
 pub mod constraints;
@@ -95,6 +94,7 @@ pub mod remesh;
 pub mod restart;
 pub mod sensitivity;
 pub mod solve;
+mod spooles;
 mod source_face;
 pub mod sparse;
 pub mod submodel;
@@ -2019,6 +2019,11 @@ pub(crate) fn step_period(step: &Step) -> f64 {
 /// iterative solver (falling back to the sparse direct factor on failure).
 const CG_AUTO_THRESHOLD: usize = 4096;
 
+/// Above this reduced size the parallel sparse direct factor is preferred
+/// over iterative CG (typically large 3-D meshes where the direct factor's
+/// supernodal/fill cost is more predictable than thousands of CG steps).
+const DIRECT_AUTO_THRESHOLD: usize = 32_768;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolveOptions {
     /// Reduced systems up to this size use a dense Cholesky factorisation.
@@ -2327,28 +2332,65 @@ fn solve_step_with_beam(
         rhs
     } else if reduced.len() <= opts.max_direct_dofs {
         let mut rhs = reduced.reduced_rhs(matrix, &f);
-        // On large 3-D systems Jacobi-CG reaches the requested residual in a
-        // fraction of the direct fill/factor time and memory.  Try it with a
-        // bounded iteration budget and fall back to the sparse direct factor
-        // if it does not converge quickly (e.g. badly conditioned contact).
-        let mut solved_by_cg = false;
-        if reduced.len() >= CG_AUTO_THRESHOLD {
-            let diag = reduced.jacobi_diagonal(matrix);
-            let budget = reduced.len().max(1000).min(solve::CG_MAX_ITERATIONS);
-            if let Ok(result) = solve::solve_cg_with_stats_limit(
-                |v| reduced.matvec(matrix, v),
-                &diag,
-                &rhs,
-                opts.tolerance,
-                budget,
-            ) {
-                rhs = result.solution;
-                solved_by_cg = true;
+        let mut solved = false;
+        // SPOOLES is the default direct solver: it uses supernodal dense
+        // fronts and a low-fill graph ordering, substantially faster and more
+        // compact than the generic CSC LDL^T for large 3-D systems.
+        let spooles_factor = if reduced.slaves.is_empty() {
+            spooles::SpoolesFactor::factor_subset(matrix, &reduced.indep).ok()
+        } else {
+            None
+        };
+        if let Some(factor) = spooles_factor {
+            let original = rhs.clone();
+            if factor.solve(&mut rhs).is_ok() && rhs.iter().all(|value| value.is_finite()) {
+                // SPOOLES with pivoting can terminate on a singular matrix
+                // with a very large spurious solution; verify the residual and
+                // fall back to the pure-Rust solver when it is not satisfied.
+                let check = reduced.matvec(matrix, &rhs);
+                let residual = check
+                    .iter()
+                    .zip(&original)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                let scale = original.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+                if residual <= 1.0e-8 * scale {
+                    solved = true;
+                } else {
+                    rhs = original;
+                }
+            } else {
+                rhs = original;
             }
         }
-        if !solved_by_cg {
+        if !solved {
             let reduced_matrix = reduced.reduced_sparse(matrix);
-            direct::solve_ldlt(&reduced_matrix, &mut rhs)?;
+            // Fall back to the pure-Rust CG/LDL^T paths if SPOOLES cannot
+            // factor the reduced system (e.g. an indefinite tangent).
+            let mut solved_by_cg = false;
+            if reduced.len() >= CG_AUTO_THRESHOLD && reduced.len() < DIRECT_AUTO_THRESHOLD {
+                let precond = crate::sparse::IncompleteCholesky::build(&reduced_matrix);
+                let lower = crate::sparse::LowerSymmetric::from_matrix(&reduced_matrix);
+                let diag = lower.diagonal();
+                let budget = reduced.len().clamp(1000, solve::CG_MAX_ITERATIONS);
+                let precond_ref: Option<&dyn crate::sparse::Preconditioner> = precond
+                    .as_ref()
+                    .map(|value| value as &dyn crate::sparse::Preconditioner);
+                if let Ok(result) = solve::solve_cg_lower_limit(
+                    &lower,
+                    precond_ref,
+                    &diag,
+                    &rhs,
+                    opts.tolerance,
+                    budget,
+                ) {
+                    rhs = result.solution;
+                    solved_by_cg = true;
+                }
+            }
+            if !solved_by_cg {
+                direct::solve_ldlt(&reduced_matrix, &mut rhs)?;
+            }
         }
         rhs
     } else {

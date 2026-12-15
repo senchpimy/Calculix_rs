@@ -6,6 +6,7 @@
 //! pivot is non-positive or the iteration breaks down.
 
 use crate::SolveError;
+use crate::sparse::Preconditioner;
 
 /// Maximum number of conjugate-gradient iterations.
 pub const CG_MAX_ITERATIONS: usize = 200_000;
@@ -209,6 +210,90 @@ where
         iterations: max_iterations.max(1),
         residual,
     })
+}
+
+/// CG on a symmetric lower-triangle matrix storage.
+pub fn solve_cg_lower_limit(
+    matrix: &crate::sparse::LowerSymmetric,
+    precond: Option<&dyn Preconditioner>,
+    diag: &[f64],
+    b: &[f64],
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<CgResult, SolveError> {
+    let n = b.len();
+    if n == 0 {
+        return Ok(CgResult {
+            solution: Vec::new(),
+            stats: CgStats { iterations: 0, residual: 0.0 },
+        });
+    }
+    if precond.is_none() && diag.len() != n {
+        return Err(SolveError::Singular { dof: 0 });
+    }
+    let bnorm = dot(b, b).sqrt();
+    let mut x = vec![0.0; n];
+    if bnorm == 0.0 || !bnorm.is_finite() {
+        return Ok(CgResult {
+            solution: x,
+            stats: CgStats { iterations: 0, residual: 0.0 },
+        });
+    }
+    let target = tolerance.max(0.0) * bnorm;
+    let mut r = b.to_vec();
+    let mut z = vec![0.0; n];
+    if let Some(precond) = precond {
+        precond.apply_into(&r, &mut z);
+    } else {
+        for i in 0..n {
+            let d = diag[i];
+            z[i] = if d > 0.0 && d.is_finite() { r[i] / d } else { r[i] };
+        }
+    }
+    let mut p = z.clone();
+    let mut ap = vec![0.0; n];
+    let mut rz = dot(&r, &z);
+    for iteration in 0..max_iterations.max(1) {
+        matrix.mul_into(&p, &mut ap);
+        let pap = dot(&p, &ap);
+        if !pap.is_finite() || pap <= 0.0 {
+            return Err(SolveError::Singular { dof: 0 });
+        }
+        let alpha = rz / pap;
+        if !alpha.is_finite() {
+            return Err(SolveError::Singular { dof: 0 });
+        }
+        for i in 0..n {
+            x[i] += alpha * p[i];
+            r[i] -= alpha * ap[i];
+        }
+        let residual = norm(&r);
+        if residual <= target {
+            return Ok(CgResult {
+                solution: x,
+                stats: CgStats { iterations: iteration + 1, residual: residual / bnorm },
+            });
+        }
+        if let Some(precond) = precond {
+            precond.apply_into(&r, &mut z);
+        } else {
+            for i in 0..n {
+                let d = diag[i];
+                z[i] = if d > 0.0 && d.is_finite() { r[i] / d } else { r[i] };
+            }
+        }
+        let rz_new = dot(&r, &z);
+        if !rz_new.is_finite() || rz_new <= 0.0 {
+            return Err(SolveError::Singular { dof: 0 });
+        }
+        let beta = rz_new / rz;
+        for i in 0..n {
+            p[i] = z[i] + beta * p[i];
+        }
+        rz = rz_new;
+    }
+    let residual = norm(&r) / bnorm;
+    Err(SolveError::NotConverged { iterations: max_iterations.max(1), residual })
 }
 
 /// Solve `A x = b` with the optional CubeCL GPU backend.
