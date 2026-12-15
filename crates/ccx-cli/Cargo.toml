@@ -1,0 +1,21 @@
+[package]
+name = "ccx-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Command line driver (ccx clone) for the CalculiX Rust port"
+
+[[bin]]
+name = "ccx-rs"
+path = "src/main.rs"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-input.workspace = true
+ccx-fem.workspace = true
+ccx-solver.workspace = true
+ccx-io.workspace = true
+ccx-expand = { path = "../ccx-expand" }
+ccx-restart = { path = "../ccx-restart" }
+ccx-submodel = { path = "../ccx-submodel" }
+anyhow.workspace = true

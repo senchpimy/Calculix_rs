@@ -1,0 +1,57 @@
+[package]
+name = "ccx-solver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Assembly, constraints and linear static solution for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-fem.workspace = true
+ccx-dynamics.workspace = true
+ccx-elements2.workspace = true
+ccx-elements3.workspace = true
+ccx-contact.workspace = true
+# Not declared in the workspace dependencies (the workspace manifest belongs to
+# the integrator); the solver needs the beam and shell formulations and the
+# procedure drivers of this integration wave.
+ccx-beam = { path = "../ccx-beam" }
+ccx-shell = { path = "../ccx-shell" }
+# Exact CalculiX 1-D/2-D -> 3-D expansion (`gen3delem.f`).  The static driver
+# expands beams/shells/trusses/planes/membranes once before dof numbering and
+# recovers the results onto the source elements.
+ccx-expand = { path = "../ccx-expand" }
+# Nonlinear procedures and the constitutive models of the integration wave.
+ccx-nonlinear.workspace = true
+ccx-material = { path = "../ccx-material" }
+ccx-materials-advanced.workspace = true
+ccx-heat.workspace = true
+ccx-thermal.workspace = true
+ccx-cyclic.workspace = true
+# Fluid network (`D` elements) and CFD (`F3D8`) procedures of the
+# integration wave (phase E).
+ccx-fluid.workspace = true
+ccx-cfd.workspace = true
+ccx-io.workspace = true
+ccx-opt.workspace = true
+# Backlog integration (wave 7): restart continuation, submodelling,
+# superelements and the adaptive remesh loop.
+ccx-restart = { path = "../ccx-restart" }
+ccx-submodel = { path = "../ccx-submodel" }
+ccx-substructure = { path = "../ccx-substructure" }
+ccx-remesh = { path = "../ccx-remesh" }
+thiserror.workspace = true
+# Optional GPU backend.  Pinned to the last stable cubecl release (0.11.4);
+# the default build does not pull it in.  `gpu` selects the wgpu runtime,
+# which works on Vulkan/Metal/DX12/WebGPU through WGSL.  `gpu-cpu` selects
+# cubecl's LLVM CPU runtime instead (not enabled by default because it needs
+# LLVM to be present at build time).
+cubecl = { version = "=0.11.4", optional = true }
+
+[features]
+default = []
+gpu = ["dep:cubecl", "cubecl/wgpu"]
+gpu-cpu = ["dep:cubecl", "cubecl/cpu"]
+
+[dev-dependencies]
+ccx-input.workspace = true

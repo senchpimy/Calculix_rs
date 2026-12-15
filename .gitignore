@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.dat
+*.frd
+!../test/*.dat.ref
+!../test/*.frd.ref

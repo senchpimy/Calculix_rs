@@ -1,0 +1,9 @@
+[package]
+name = "ccx-substructure"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Substructure and superelement support for the CalculiX Rust port"
+
+[dependencies]
+thiserror.workspace = true

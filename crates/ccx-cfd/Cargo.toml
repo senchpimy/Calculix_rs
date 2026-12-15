@@ -1,0 +1,12 @@
+[package]
+name = "ccx-cfd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Computational fluid dynamics formulations for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-fem.workspace = true
+ccx-fluid.workspace = true
+thiserror.workspace = true

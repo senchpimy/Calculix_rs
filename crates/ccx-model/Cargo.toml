@@ -1,0 +1,9 @@
+[package]
+name = "ccx-model"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared finite element model types for the CalculiX Rust port"
+
+[dependencies]
+thiserror.workspace = true

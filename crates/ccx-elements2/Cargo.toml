@@ -1,0 +1,11 @@
+[package]
+name = "ccx-elements2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axisymmetric, membrane, T3D3 and GAPUNI elements for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-fem.workspace = true
+thiserror.workspace = true

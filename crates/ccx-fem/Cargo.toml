@@ -1,0 +1,11 @@
+[package]
+name = "ccx-fem"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Finite element formulations (shape functions, quadrature, stiffness)"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-material = { path = "../ccx-material" }
+thiserror.workspace = true

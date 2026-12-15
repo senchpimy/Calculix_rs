@@ -1,0 +1,77 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ccx-model",
+    "crates/ccx-input",
+    "crates/ccx-fem",
+    "crates/ccx-solver",
+    "crates/ccx-io",
+    "crates/ccx-cli",
+    "crates/ccx-beam",
+    "crates/ccx-shell",
+    "crates/ccx-thermal",
+    "crates/ccx-dynamics",
+    "crates/ccx-material",
+    "crates/ccx-contact",
+    "crates/ccx-elements2",
+    "crates/ccx-nonlinear",
+    "crates/ccx-heat",
+    "crates/ccx-fluid",
+    "crates/ccx-elements3",
+    "crates/ccx-opt",
+    "crates/ccx-cyclic",
+    "crates/ccx-substructure",
+    "crates/ccx-restart",
+    "crates/ccx-submodel",
+    "crates/ccx-regression",
+    "crates/ccx-cfd",
+    "crates/ccx-em",
+    "crates/ccx-materials-advanced",
+    "crates/ccx-radiation",
+    "crates/ccx-xfem",
+    "crates/ccx-remesh",
+    "crates/ccx-random",
+    "crates/ccx-bench",
+    "crates/ccx-expand",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[workspace.dependencies]
+ccx-model = { path = "crates/ccx-model" }
+ccx-input = { path = "crates/ccx-input" }
+ccx-fem = { path = "crates/ccx-fem" }
+ccx-solver = { path = "crates/ccx-solver" }
+ccx-io = { path = "crates/ccx-io" }
+ccx-dynamics = { path = "crates/ccx-dynamics" }
+ccx-contact = { path = "crates/ccx-contact" }
+ccx-elements2 = { path = "crates/ccx-elements2" }
+ccx-thermal = { path = "crates/ccx-thermal" }
+ccx-nonlinear = { path = "crates/ccx-nonlinear" }
+ccx-heat = { path = "crates/ccx-heat" }
+ccx-fluid = { path = "crates/ccx-fluid" }
+ccx-elements3 = { path = "crates/ccx-elements3" }
+ccx-opt = { path = "crates/ccx-opt" }
+ccx-cyclic = { path = "crates/ccx-cyclic" }
+ccx-substructure = { path = "crates/ccx-substructure" }
+ccx-restart = { path = "crates/ccx-restart" }
+ccx-submodel = { path = "crates/ccx-submodel" }
+ccx-regression = { path = "crates/ccx-regression" }
+ccx-cfd = { path = "crates/ccx-cfd" }
+ccx-em = { path = "crates/ccx-em" }
+ccx-materials-advanced = { path = "crates/ccx-materials-advanced" }
+ccx-radiation = { path = "crates/ccx-radiation" }
+ccx-xfem = { path = "crates/ccx-xfem" }
+ccx-remesh = { path = "crates/ccx-remesh" }
+ccx-random = { path = "crates/ccx-random" }
+ccx-bench = { path = "crates/ccx-bench" }
+ccx-expand = { path = "crates/ccx-expand" }
+thiserror = "1"
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+debug = false

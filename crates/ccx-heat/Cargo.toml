@@ -1,0 +1,11 @@
+[package]
+name = "ccx-heat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Heat-transfer analysis drivers for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-thermal.workspace = true
+thiserror.workspace = true

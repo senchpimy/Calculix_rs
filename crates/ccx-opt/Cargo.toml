@@ -1,0 +1,9 @@
+[package]
+name = "ccx-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Design optimisation routines for the CalculiX Rust port"
+
+[dependencies]
+thiserror.workspace = true

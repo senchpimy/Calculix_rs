@@ -1,0 +1,25 @@
+[package]
+name = "ccx-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CalculiX .dat/.frd result writers for the Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+# Needed for the natural coordinates of the integration points (the
+# extrapolation itself is implemented in this crate; see `extrapolate`).
+ccx-fem.workspace = true
+# Beam print scheme/weights for the `*EL FILE, SECTION FORCES` block
+# (`map3dto1d2d.f`); the element formulations stay in `ccx-beam`.
+ccx-beam = { path = "../ccx-beam" }
+# Layer result layout for composite shells (`points_per_layer`).
+ccx-shell = { path = "../ccx-shell" }
+thiserror.workspace = true
+
+[dev-dependencies]
+# Golden tests parse the reference decks of ../test directly.
+ccx-input.workspace = true
+# The `*SECTION PRINT` tests solve the reference decks so that the statistics
+# can be compared with `../test/beamp.dat.ref` / `capacitor.dat.ref`.
+ccx-solver.workspace = true

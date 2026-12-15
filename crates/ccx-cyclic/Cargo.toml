@@ -1,0 +1,10 @@
+[package]
+name = "ccx-cyclic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cyclic symmetry handling for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+thiserror.workspace = true

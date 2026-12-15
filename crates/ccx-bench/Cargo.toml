@@ -1,0 +1,23 @@
+[package]
+name = "ccx-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Performance benchmark harness for the CalculiX Rust port"
+
+[[bin]]
+name = "ccx-bench"
+path = "src/main.rs"
+
+[features]
+default = []
+# Optional GPU benchmark group (`--gpu`); forwards to the solver's CubeCL
+# backend.  The default benchmark build has no GPU dependencies.
+gpu = ["ccx-solver/gpu"]
+
+[dependencies]
+ccx-model.workspace = true
+ccx-solver.workspace = true
+ccx-io.workspace = true
+ccx-restart.workspace = true
+thiserror.workspace = true

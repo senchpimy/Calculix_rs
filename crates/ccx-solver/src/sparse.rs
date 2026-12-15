@@ -1,0 +1,494 @@
+//! Minimal symmetric sparse matrix used for the global stiffness matrix.
+//!
+//! Assembly is done with triplets ([`SparseMatrix::add`]); once all elements
+//! have contributed, [`SparseMatrix::finish`] sorts and sums the triplets into
+//! a compressed sparse row (CSR) layout.  Only the symmetric part is stored
+//! conceptually: [`SparseMatrix::add`] inserts both `(i, j)` and `(j, i)`, so
+//! the resulting matrix is exactly symmetric and matrix-vector products use
+//! the full (both-triangle) representation.
+
+/// A square sparse matrix in CSR form, built from triplets.
+#[derive(Debug, Clone, Default)]
+pub struct SparseMatrix {
+    n: usize,
+    /// Pending symmetric triplets (`row <= column`) before
+    /// [`SparseMatrix::finish`] is called.  Only one triangle is stored during
+    /// assembly; `finish` expands it into the full symmetric CSR layout.
+    triplets: Vec<(usize, usize, f64)>,
+    /// Directional (potentially non-symmetric) entries added through
+    /// [`SparseMatrix::add_unsymmetric`].
+    unsymmetric: Vec<(usize, usize, f64)>,
+    /// CSR row pointers (`len == n + 1` after `finish`).
+    indptr: Vec<usize>,
+    /// CSR column indices.
+    indices: Vec<usize>,
+    /// CSR values.
+    values: Vec<f64>,
+    finished: bool,
+}
+
+impl SparseMatrix {
+    /// Create an empty `n x n` matrix.
+    pub fn new(n: usize) -> Self {
+        Self {
+            n,
+            triplets: Vec::new(),
+            unsymmetric: Vec::new(),
+            indptr: vec![0; n + 1],
+            indices: Vec::new(),
+            values: Vec::new(),
+            finished: false,
+        }
+    }
+
+    /// Create an empty `n x n` matrix with room for `triplets` pending
+    /// symmetric entries.
+    ///
+    /// The assembly routines know an upper bound from the element dof counts,
+    /// so pre-sizing avoids the repeated growth/copy of the triplet vector.
+    pub fn with_capacity(n: usize, triplets: usize) -> Self {
+        Self {
+            n,
+            triplets: Vec::with_capacity(triplets),
+            unsymmetric: Vec::new(),
+            indptr: vec![0; n + 1],
+            indices: Vec::new(),
+            values: Vec::new(),
+            finished: false,
+        }
+    }
+
+    /// Reserve room for `additional` more symmetric triplets.
+    pub fn reserve(&mut self, additional: usize) {
+        self.triplets.reserve(additional);
+    }
+
+    /// Matrix dimension.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Number of stored (structural) entries; only meaningful after `finish`.
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Compressed sparse row storage as `(row_ptr, column_indices, values)`.
+    ///
+    /// `row_ptr` has `n + 1` entries; row `i` is the slice
+    /// `row_ptr[i]..row_ptr[i + 1]`.  Before [`SparseMatrix::finish`] the
+    /// slices are empty.  This is the representation consumed by the optional
+    /// GPU backend (`crate::gpu`).
+    pub fn csr(&self) -> (&[usize], &[usize], &[f64]) {
+        (&self.indptr, &self.indices, &self.values)
+    }
+
+    /// True once triplet assembly has been flushed into CSR.
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Add `value` to entry `(i, j)`.  The symmetric entry `(j, i)` is implied
+    /// and materialised by [`SparseMatrix::finish`].  Out-of-range indices are
+    /// ignored (the solver never produces them, but this keeps the operation
+    /// panic-free).
+    pub fn add(&mut self, i: usize, j: usize, value: f64) {
+        if i >= self.n || j >= self.n || !value.is_finite() {
+            return;
+        }
+        if i <= j {
+            self.triplets.push((i, j, value));
+        } else {
+            self.triplets.push((j, i, value));
+        }
+    }
+
+    /// Add only one direction of an entry.  Used for tests and when the caller
+    /// already provides both triangles.
+    pub fn add_unsymmetric(&mut self, i: usize, j: usize, value: f64) {
+        if i >= self.n || j >= self.n || !value.is_finite() {
+            return;
+        }
+        self.unsymmetric.push((i, j, value));
+    }
+
+    /// Sort/sum the triplets into CSR storage.
+    pub fn finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.indptr = vec![0; self.n + 1];
+        self.indices.clear();
+        self.values.clear();
+        if self.unsymmetric.is_empty() {
+            self.finish_symmetric();
+        } else {
+            self.finish_general();
+        }
+        self.triplets = Vec::new();
+        self.unsymmetric = Vec::new();
+        self.finished = true;
+    }
+
+    /// Fast path for the (overwhelmingly common) symmetric matrix: sort only
+    /// the upper triangle, sum duplicates, then emit both triangles directly
+    /// into CSR without materialising a second full triplet list.
+    fn finish_symmetric(&mut self) {
+        self.triplets.sort_unstable_by_key(|&(r, c, _)| (r, c));
+        // First pass: sum duplicate upper-triangle entries in place.
+        let mut unique = 0usize;
+        for index in 0..self.triplets.len() {
+            let (r, c, value) = self.triplets[index];
+            if unique > 0 {
+                let (lr, lc, last) = &mut self.triplets[unique - 1];
+                if *lr == r && *lc == c {
+                    *last += value;
+                    continue;
+                }
+            }
+            self.triplets[unique] = (r, c, value);
+            unique += 1;
+        }
+        self.triplets.truncate(unique);
+        // Count row lengths (both triangles).
+        for &(r, c, _) in &self.triplets {
+            self.indptr[r + 1] += 1;
+            if r != c {
+                self.indptr[c + 1] += 1;
+            }
+        }
+        for row in 0..self.n {
+            self.indptr[row + 1] += self.indptr[row];
+        }
+        let nnz = self.indptr[self.n];
+        self.indices.resize(nnz, 0);
+        self.values.resize(nnz, 0.0);
+        let mut cursor = self.indptr[..self.n].to_vec();
+        for &(r, c, value) in &self.triplets {
+            self.indices[cursor[r]] = c;
+            self.values[cursor[r]] = value;
+            cursor[r] += 1;
+            if r != c {
+                self.indices[cursor[c]] = r;
+                self.values[cursor[c]] = value;
+                cursor[c] += 1;
+            }
+        }
+    }
+
+    /// General path used when directional entries were added: expand the
+    /// symmetric triplets into both triangles, merge the unsymmetric entries,
+    /// sort and sum everything exactly like the original triplet assembly.
+    fn finish_general(&mut self) {
+        let upper: Vec<(usize, usize, f64)> = std::mem::take(&mut self.triplets);
+        let mut all = Vec::with_capacity(2 * upper.len() + self.unsymmetric.len());
+        for (r, c, value) in upper {
+            all.push((r, c, value));
+            if r != c {
+                all.push((c, r, value));
+            }
+        }
+        all.append(&mut self.unsymmetric);
+        all.sort_unstable_by_key(|&(r, c, _)| (r, c));
+        let mut last: Option<(usize, usize)> = None;
+        for &(r, c, v) in &all {
+            if let Some((lr, lc)) = last
+                && lr == r
+                && lc == c
+            {
+                if let Some(last_val) = self.values.last_mut() {
+                    *last_val += v;
+                }
+                continue;
+            }
+            self.indices.push(c);
+            self.values.push(v);
+            self.indptr[r + 1] += 1;
+            last = Some((r, c));
+        }
+        for row in 0..self.n {
+            self.indptr[row + 1] += self.indptr[row];
+        }
+    }
+
+    /// Iterate over one row as `(column, value)` pairs.
+    pub fn row(&self, i: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let start = self.indptr.get(i).copied().unwrap_or(0);
+        let end = self.indptr.get(i + 1).copied().unwrap_or(start);
+        self.indices[start..end]
+            .iter()
+            .copied()
+            .zip(self.values[start..end].iter().copied())
+    }
+
+    /// Diagonal entries.
+    pub fn diagonal(&self) -> Vec<f64> {
+        let mut diag = vec![0.0; self.n];
+        for (i, value) in diag.iter_mut().enumerate() {
+            for (j, v) in self.row(i) {
+                if j == i {
+                    *value = v;
+                }
+            }
+        }
+        diag
+    }
+
+    /// Add `relative * max(diagonal)` to every diagonal entry.
+    ///
+    /// Used only for `*PRE-TENSION SECTION` models: the cut releases a
+    /// zero-energy interface mode because `ccx-fem` has no hourglass control
+    /// for reduced-integration solids.  The mode is orthogonal to the applied
+    /// pre-tension load, so the solution in the loaded subspace is unchanged.
+    pub fn regularize_diagonal(&mut self, relative: f64) {
+        if !self.finished || relative <= 0.0 {
+            return;
+        }
+        let Some(max) = self
+            .diagonal()
+            .iter()
+            .map(|value| value.abs())
+            .fold(None, |acc: Option<f64>, value| {
+                Some(acc.map_or(value, |m| m.max(value)))
+            })
+        else {
+            return;
+        };
+        let max = if !max.is_finite() || max <= 0.0 {
+            1.0
+        } else {
+            max
+        };
+        let epsilon = relative * max;
+        for i in 0..self.n {
+            let start = self.indptr[i];
+            let end = self.indptr[i + 1];
+            for slot in start..end {
+                if self.indices[slot] == i {
+                    self.values[slot] += epsilon;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Add a relative diagonal floor to **every** row, inserting the
+    /// diagonal entry when the assembled matrix has none.
+    ///
+    /// [`SparseMatrix::regularize_diagonal`] only shifts existing diagonal
+    /// entries; an expanded interface dof can have an entirely empty row and
+    /// still produce a zero pivot.  This variant rebuilds the CSR arrays with
+    /// the missing diagonal entries included.
+    pub fn regularize_all_diagonal(&mut self, relative: f64) {
+        if !self.finished || relative <= 0.0 {
+            return;
+        }
+        let Some(max) = self
+            .diagonal()
+            .iter()
+            .map(|value| value.abs())
+            .fold(None, |acc: Option<f64>, value| {
+                Some(acc.map_or(value, |m| m.max(value)))
+            })
+        else {
+            return;
+        };
+        let max = if !max.is_finite() || max <= 0.0 {
+            1.0
+        } else {
+            max
+        };
+        let epsilon = relative * max;
+        let mut indptr = Vec::with_capacity(self.n + 1);
+        let mut indices = Vec::with_capacity(self.indices.len() + self.n);
+        let mut values = Vec::with_capacity(self.values.len() + self.n);
+        indptr.push(0);
+        for i in 0..self.n {
+            let start = self.indptr[i];
+            let end = self.indptr[i + 1];
+            let mut had_diagonal = false;
+            for slot in start..end {
+                let column = self.indices[slot];
+                let mut value = self.values[slot];
+                if column == i {
+                    had_diagonal = true;
+                    value += epsilon;
+                }
+                indices.push(column);
+                values.push(value);
+            }
+            if !had_diagonal {
+                // Keep the CSR row sorted: insert the diagonal before the
+                // first column greater than `i`.
+                let row_start = *indptr.last().unwrap_or(&0);
+                let insert_at = (row_start..indices.len())
+                    .find(|&slot| indices[slot] > i)
+                    .unwrap_or(indices.len());
+                indices.insert(insert_at, i);
+                values.insert(insert_at, epsilon);
+            }
+            indptr.push(indices.len());
+        }
+        self.indptr = indptr;
+        self.indices = indices;
+        self.values = values;
+    }
+
+    /// Matrix-vector product `y = A x`.
+    ///
+    /// # Panics
+    /// Never: a short `x` is treated as zero-padded, which keeps callers free
+    /// of ad-hoc length checks.
+    pub fn mul(&self, x: &[f64]) -> Vec<f64> {
+        let mut y = vec![0.0; self.n];
+        for (i, yi) in y.iter_mut().enumerate() {
+            let mut sum = 0.0;
+            for (j, v) in self.row(i) {
+                if let Some(xj) = x.get(j) {
+                    sum += v * xj;
+                }
+            }
+            *yi = sum;
+        }
+        y
+    }
+
+    /// Extract the dense submatrix `A[rows, rows]` for the given global dof
+    /// list, returned row-major (`rows.len()^2` values).
+    pub fn dense_submatrix(&self, rows: &[usize]) -> Vec<f64> {
+        let m = rows.len();
+        let mut local = vec![usize::MAX; self.n];
+        for (k, &g) in rows.iter().enumerate() {
+            if g < self.n {
+                local[g] = k;
+            }
+        }
+        let mut dense = vec![0.0; m * m];
+        for (k, &g) in rows.iter().enumerate() {
+            if g >= self.n {
+                continue;
+            }
+            for (j, v) in self.row(g) {
+                let lj = local[j];
+                if lj != usize::MAX {
+                    dense[k * m + lj] += v;
+                }
+            }
+        }
+        dense
+    }
+
+    /// Maximum absolute diagonal entry (used for singularity thresholds).
+    pub fn max_abs_diagonal(&self) -> f64 {
+        self.diagonal()
+            .iter()
+            .fold(0.0_f64, |acc, v| acc.max(v.abs()))
+    }
+
+    /// Check exact structural/value symmetry.  Primarily used by tests.
+    pub fn is_symmetric(&self, tol: f64) -> bool {
+        for i in 0..self.n {
+            for (j, v) in self.row(i) {
+                let mut transposed = 0.0;
+                for (k, w) in self.row(j) {
+                    if k == i {
+                        transposed = w;
+                        break;
+                    }
+                }
+                if (v - transposed).abs() > tol {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn triplet_assembly_and_matvec() {
+        let mut k = SparseMatrix::new(3);
+        k.add(0, 0, 2.0);
+        k.add(1, 1, 3.0);
+        k.add(2, 2, 4.0);
+        k.add(0, 1, -1.0);
+        k.add(1, 2, 0.5);
+        k.finish();
+        assert!(k.is_symmetric(1e-15));
+        assert_eq!(k.nnz(), 7);
+        let y = k.mul(&[1.0, 2.0, 3.0]);
+        assert!((y[0] - 0.0).abs() < 1e-14);
+        assert!((y[1] - 6.5).abs() < 1e-14);
+        assert!((y[2] - 13.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn duplicate_entries_are_summed() {
+        let mut k = SparseMatrix::new(2);
+        k.add(0, 0, 1.0);
+        k.add(0, 0, 2.5);
+        k.finish();
+        assert_eq!(k.nnz(), 1);
+        assert!((k.diagonal()[0] - 3.5).abs() < 1e-15);
+    }
+
+    #[test]
+    fn dense_submatrix_extraction() {
+        let mut k = SparseMatrix::new(4);
+        for i in 0..4 {
+            k.add(i, i, (i + 1) as f64);
+        }
+        k.add(1, 3, 7.0);
+        k.finish();
+        let sub = k.dense_submatrix(&[1, 3]);
+        assert_eq!(sub, vec![2.0, 7.0, 7.0, 4.0]);
+    }
+
+    #[test]
+    fn lower_triangle_add_is_normalised_to_the_upper_triangle() {
+        let mut k = SparseMatrix::with_capacity(3, 3);
+        k.add(2, 0, 5.0);
+        k.add(1, 1, 2.0);
+        k.finish();
+        assert_eq!(k.nnz(), 3);
+        assert!(k.is_symmetric(0.0));
+        assert_eq!(
+            k.dense_submatrix(&[0, 1, 2]),
+            vec![0.0, 0.0, 5.0, 0.0, 2.0, 0.0, 5.0, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn unsymmetric_entries_are_preserved_in_the_general_path() {
+        let mut k = SparseMatrix::new(2);
+        k.add(0, 1, 3.0);
+        k.add_unsymmetric(0, 1, -1.0);
+        k.add_unsymmetric(1, 0, 4.0);
+        k.finish();
+        let dense = k.dense_submatrix(&[0, 1]);
+        assert_eq!(dense, vec![0.0, 2.0, 7.0, 0.0]);
+        assert!(!k.is_symmetric(1e-12));
+    }
+
+    #[test]
+    fn regularize_all_diagonal_inserts_missing_diagonal_entries() {
+        let mut k = SparseMatrix::new(3);
+        k.add(0, 1, 4.0);
+        k.add(1, 2, 1.0);
+        k.finish();
+        assert_eq!(k.diagonal(), vec![0.0, 0.0, 0.0]);
+        k.regularize_all_diagonal(1.0e-6);
+        let diagonal = k.diagonal();
+        assert!(diagonal.iter().all(|value| *value > 0.0), "{diagonal:?}");
+        let dense = k.dense_submatrix(&[0, 1, 2]);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((dense[i * 3 + j] - dense[j * 3 + i]).abs() < 1e-15);
+            }
+        }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ccx-em"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Electromagnetic formulations for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-fem.workspace = true
+thiserror.workspace = true

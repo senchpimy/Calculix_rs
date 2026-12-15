@@ -1,0 +1,16 @@
+[package]
+name = "ccx-expand"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "1-D/2-D to 3-D element expansion (gen3delem) for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+# Golden tests parse the reference decks of ../test and compare the node
+# numbering with the FRD expansion already implemented in `ccx-io`.
+ccx-input.workspace = true
+ccx-io.workspace = true

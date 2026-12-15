@@ -1,0 +1,10 @@
+[package]
+name = "ccx-random"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Random field and stochastic input routines for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+thiserror.workspace = true

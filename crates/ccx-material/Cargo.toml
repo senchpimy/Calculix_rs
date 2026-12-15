@@ -1,0 +1,12 @@
+[package]
+name = "ccx-material"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Constitutive models and Newton-Raphson driver for the CalculiX Rust port"
+
+[dependencies]
+thiserror.workspace = true
+
+[dev-dependencies]
+ccx-input.workspace = true

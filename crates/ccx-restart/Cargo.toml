@@ -1,0 +1,13 @@
+[package]
+name = "ccx-restart"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Restart file handling for the CalculiX Rust port"
+
+[dependencies]
+ccx-model.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ccx-input.workspace = true

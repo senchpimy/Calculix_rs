@@ -1,0 +1,17 @@
+[package]
+name = "ccx-regression"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Regression harness against CalculiX reference results for the Rust port"
+
+[[bin]]
+name = "ccx-regression"
+path = "src/main.rs"
+
+[dependencies]
+ccx-model.workspace = true
+ccx-input.workspace = true
+ccx-solver.workspace = true
+ccx-io.workspace = true
+anyhow.workspace = true
