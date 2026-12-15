@@ -818,15 +818,15 @@ fn run(args: &Args) -> Result<()> {
         explicit_min,
         explicit_max,
     )?;
-    let mut job = match &initial_expanded {
-        Some(expanded) => {
-            ccx_solver::expand_integration::recover_job(&model, expanded, &initial_raw)
-        }
-        None => initial_raw.clone(),
+    let mut initial_raw = Some(initial_raw);
+    let mut job = if let Some(expanded) = &initial_expanded {
+        let raw = initial_raw.as_ref().expect("initial solution");
+        let mut job = ccx_solver::expand_integration::recover_job(&model, expanded, raw);
+        fill_membrane_source_stress(&mut job, &model, expanded, raw);
+        job
+    } else {
+        initial_raw.take().expect("initial solution")
     };
-    if let Some(expanded) = &initial_expanded {
-        fill_membrane_source_stress(&mut job, &model, expanded, &initial_raw);
-    }
 
     // --- adaptive remesh loop (`*REFINE MESH`) ---------------------------
     if resume.is_some() && backlog.refine.iter().any(Option::is_some) {
@@ -878,7 +878,7 @@ fn run(args: &Args) -> Result<()> {
             Some(expanded) => {
                 ccx_solver::expand_integration::recover_job(&model, expanded, &next_raw)
             }
-            None => next_raw.clone(),
+            None => next_raw,
         };
     }
 
@@ -907,9 +907,18 @@ fn run(args: &Args) -> Result<()> {
     }
 
     // On a restart only the continuation increments are written (the
-    // reference `beamread*.dat.ref` starts at the continuation step).
-    let mut output = job.clone();
-    if let Some(state) = &resume {
+    // reference `beamread*.dat.ref` starts at the continuation step).  In the
+    // common non-restart case move the solution instead of cloning every
+    // increment result.
+    let harmonic_sets = if let Some(state) = &resume {
+        let mut sets = harmonic_output(&model, &job, &job.harmonic);
+        sets.retain(|set| set.step >= state.start_step);
+        Some(sets)
+    } else {
+        None
+    };
+    let output = if let Some(state) = &resume {
+        let mut output = job.clone();
         output
             .steps
             .retain(|result| result.step >= state.start_step);
@@ -920,7 +929,10 @@ fn run(args: &Args) -> Result<()> {
             .retain(|set| set.step >= state.start_step);
         output.contact.retain(|set| set.step >= state.start_step);
         output.cfd.retain(|set| set.step >= state.start_step);
-    }
+        output
+    } else {
+        job
+    };
 
     if !args.quiet {
         for r in &output.steps {
@@ -955,12 +967,15 @@ fn run(args: &Args) -> Result<()> {
                         origin.provenance == ccx_model::ExpansionProvenance::Membrane
                     });
             if membrane_3d {
-                return Some((expanded.model.clone(), initial_raw.clone()));
+                return Some((
+                    expanded.model.clone(),
+                    initial_raw.as_ref().expect("initial solution").clone(),
+                ));
             }
             let mut pair = ccx_solver::expand_integration::expanded_frd_output(
                 &model,
                 expanded,
-                &initial_raw,
+                initial_raw.as_ref().expect("initial solution"),
             )?;
             if composite_shell_frd {
                 // `expanded_frd_output` takes the layer connectivity from
@@ -986,7 +1001,8 @@ fn run(args: &Args) -> Result<()> {
         None
     };
     let modal_sets = modal_output(&model, &output.modes);
-    let harmonic_sets = harmonic_output(&model, &job, &output.harmonic);
+    let harmonic_sets = harmonic_sets
+        .unwrap_or_else(|| harmonic_output(&model, &output, &output.harmonic));
     // `*PRE-TENSION SECTION` appends nodes to the mesh inside the solver;
     // the writers must see the same expanded model so their node/element
     // numbering matches the results.
@@ -1071,7 +1087,7 @@ fn run(args: &Args) -> Result<()> {
                     &mut cfd_extra,
                     model.nodes.len(),
                     expanded,
-                    &initial_raw,
+                    initial_raw.as_ref().expect("initial solution"),
                 );
             }
             ccx_io::write_frd_with_harmonics(
@@ -1113,7 +1129,6 @@ fn run(args: &Args) -> Result<()> {
     {
         write_secondary_files(&base, &model, &output, args.quiet)?;
     }
-
     if !args.quiet {
         println!("Job finished");
     }

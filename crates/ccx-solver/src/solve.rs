@@ -111,6 +111,24 @@ pub fn solve_cg_with_stats<F>(
 where
     F: Fn(&[f64]) -> Vec<f64>,
 {
+    solve_cg_with_stats_limit(matvec, diag, b, tolerance, CG_MAX_ITERATIONS)
+}
+
+/// Iterative solve with a caller-supplied iteration cap.
+///
+/// Used by the linear driver to attempt Jacobi-CG on large three-dimensional
+/// systems with a bounded budget and fall back to the sparse direct factor
+/// when convergence is too slow.
+pub fn solve_cg_with_stats_limit<F>(
+    matvec: F,
+    diag: &[f64],
+    b: &[f64],
+    tolerance: f64,
+    max_iterations: usize,
+) -> Result<CgResult, SolveError>
+where
+    F: Fn(&[f64]) -> Vec<f64>,
+{
     let n = b.len();
     if n == 0 {
         return Ok(CgResult {
@@ -151,7 +169,7 @@ where
     let mut z = precondition(&r, diag);
     let mut p = z.clone();
     let mut rz = dot(&r, &z);
-    for iteration in 0..CG_MAX_ITERATIONS {
+    for iteration in 0..max_iterations.max(1) {
         let ap = matvec(&p);
         let pap = dot(&p, &ap);
         if !pap.is_finite() || pap <= 0.0 {
@@ -188,7 +206,7 @@ where
     }
     let residual = norm(&r) / bnorm;
     Err(SolveError::NotConverged {
-        iterations: CG_MAX_ITERATIONS,
+        iterations: max_iterations.max(1),
         residual,
     })
 }

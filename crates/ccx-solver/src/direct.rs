@@ -265,6 +265,10 @@ pub fn nested_dissection(n: usize, adjacency: &[Vec<usize>]) -> Vec<usize> {
                 self.dissect(&rest);
                 return;
             }
+            if levels.len() <= 1 {
+                self.order.extend_from_slice(nodes);
+                return;
+            }
             let middle = levels.len() / 2;
             let left: Vec<usize> = levels[..middle].iter().flatten().copied().collect();
             let right: Vec<usize> = levels[middle + 1..].iter().flatten().copied().collect();
@@ -315,8 +319,14 @@ pub fn solve_ldlt(matrix: &SparseMatrix, b: &mut [f64]) -> Result<(), SolveError
 pub struct Factorization {
     n: usize,
     perm: Vec<usize>,
-    l_columns: Vec<Vec<(usize, f64)>>,
-    l_rows: Vec<Vec<(usize, f64)>>,
+    /// Upper-triangle column pointers of the permuted `A` pattern, reused for
+    /// the symbolic elimination-tree computation only; not kept after `factor`.
+    l_indptr: Vec<usize>,
+    /// Row indices of the lower-triangular factor `L` in CSC order (each
+    /// column `j` holds its rows `i > j`, sorted by row).
+    l_indices: Vec<u32>,
+    /// Numerical values of `L`, aligned with [`Factorization::l_indices`].
+    l_values: Vec<f64>,
     pivots: Vec<f64>,
 }
 
@@ -327,7 +337,25 @@ impl Factorization {
     /// [`SolveError::Singular`] when a pivot is non-finite or below
     /// [`PIVOT_TOLERANCE`] times the largest diagonal entry.
     pub fn factor(matrix: &SparseMatrix) -> Result<Self, SolveError> {
-        Self::factor_shifted(matrix, 0.0)
+        Self::factor_with_order(matrix, 0.0, None)
+    }
+
+    /// Matrix dimension of this factorisation.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Refactor on a matrix with the same dimension, reusing the previous
+    /// fill-reducing ordering.  Used by the nonlinear Newton loop where the
+    /// sparsity pattern changes only slightly between iterations.
+    pub fn refactor(&mut self, matrix: &SparseMatrix, relative: f64) -> Result<(), SolveError> {
+        if self.n == 0 || self.n != matrix.n() {
+            *self = Self::factor_with_order(matrix, relative, None)?;
+            return Ok(());
+        }
+        let perm = std::mem::take(&mut self.perm);
+        *self = Self::factor_with_order(matrix, relative, Some(perm))?;
+        Ok(())
     }
 
     /// Factor with a diagonal shift `relative * max|A_ii|`.
@@ -335,22 +363,32 @@ impl Factorization {
     /// Used as a fallback for a fully detached open gap, where the reduced
     /// tangent has a zero row/column and no stored diagonal entry.
     pub fn factor_regularized(matrix: &SparseMatrix, relative: f64) -> Result<Self, SolveError> {
-        Self::factor_shifted(matrix, relative)
+        Self::factor_with_order(matrix, relative, None)
     }
 
-    fn factor_shifted(matrix: &SparseMatrix, relative: f64) -> Result<Self, SolveError> {
+    fn factor_with_order(
+        matrix: &SparseMatrix,
+        relative: f64,
+        order: Option<Vec<usize>>,
+    ) -> Result<Self, SolveError> {
         let n = matrix.n();
         if n == 0 {
             return Ok(Self {
                 n: 0,
                 perm: Vec::new(),
-                l_columns: Vec::new(),
-                l_rows: Vec::new(),
+                l_indptr: Vec::new(),
+                l_indices: Vec::new(),
+                l_values: Vec::new(),
                 pivots: Vec::new(),
             });
         }
-        let graph = adjacency(matrix);
-        let perm = nested_dissection(n, &graph);
+        let perm = match order {
+            Some(perm) if perm.len() == n => perm,
+            _ => {
+                let graph = adjacency(matrix);
+                nested_dissection(n, &graph)
+            }
+        };
         let mut position = vec![usize::MAX; n];
         for (new, &old) in perm.iter().enumerate() {
             position[old] = new;
@@ -371,77 +409,142 @@ impl Factorization {
         } else {
             0.0
         };
-        let mut column_a: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+
+        // Build the permuted upper triangle in compressed column form:
+        // column k contains the entries (i, k) with i < k plus the diagonal
+        // kept separately.  All pattern storage below is flat CSR/CSC instead
+        // of one heap Vec per row/column.
+        let mut counts = vec![0usize; n];
         for old_row in 0..n {
-            let row = position[old_row];
+            let new_row = position[old_row];
             for (old_column, value) in matrix.row(old_row) {
                 if old_column <= old_row || value == 0.0 {
                     continue;
                 }
-                let column = position[old_column];
-                let (low, high) = if row < column {
-                    (row, column)
-                } else {
-                    (column, row)
-                };
-                column_a[low].push((high, value));
+                let new_column = position[old_column];
+                let high = new_row.max(new_column);
+                counts[high] += 1;
             }
         }
-        let mut l_columns: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut l_rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
-        let mut pivots = vec![0.0; n];
-        let mut work = vec![0.0; n];
-        let mut mark = vec![usize::MAX; n];
-        let mut pattern: Vec<usize> = Vec::new();
-        for j in 0..n {
-            pattern.clear();
-            mark[j] = j;
-            work[j] = diagonal[perm[j]] + shift;
-            pattern.push(j);
-            for &(k, l_jk) in &l_rows[j] {
-                let scaled = l_jk * pivots[k];
-                let column = &l_columns[k];
-                let start = column.partition_point(|&(i, _)| i < j);
-                for &(i, l_ik) in &column[start..] {
-                    if mark[i] != j {
-                        mark[i] = j;
-                        work[i] = 0.0;
-                        pattern.push(i);
-                    }
-                    work[i] -= scaled * l_ik;
-                }
-            }
-            let original = std::mem::take(&mut column_a[j]);
-            for &(i, value) in &original {
-                if mark[i] != j {
-                    mark[i] = j;
-                    work[i] = 0.0;
-                    pattern.push(i);
-                }
-                work[i] += value;
-            }
-            let pivot = work[j];
-            if !pivot.is_finite() || pivot <= threshold {
-                return Err(SolveError::Singular { dof: perm[j] });
-            }
-            pivots[j] = pivot;
-            pattern.sort_unstable();
-            for &i in &pattern {
-                if i <= j {
+        let mut ap = Vec::with_capacity(n + 1);
+        ap.push(0);
+        let mut total_entries = 0usize;
+        for &count in &counts {
+            total_entries += count;
+            ap.push(total_entries);
+        }
+        let mut ai = vec![0usize; total_entries];
+        let mut ax = vec![0.0f64; total_entries];
+        let mut cursor = ap[..n].to_vec();
+        for old_row in 0..n {
+            let new_row = position[old_row];
+            for (old_column, value) in matrix.row(old_row) {
+                if old_column <= old_row || value == 0.0 {
                     continue;
                 }
-                let value = work[i] / pivot;
-                if value != 0.0 {
-                    l_columns[j].push((i, value));
-                    l_rows[i].push((j, value));
+                let new_column = position[old_column];
+                let (low, high) = if new_row < new_column {
+                    (new_row, new_column)
+                } else {
+                    (new_column, new_row)
+                };
+                let slot = cursor[high];
+                ai[slot] = low;
+                ax[slot] = value;
+                cursor[high] = slot + 1;
+            }
+        }
+
+        // Symbolic factorization (elimination tree + column counts of L).
+        let mut parent = vec![usize::MAX; n];
+        let mut flag = vec![usize::MAX; n];
+        let mut lnz = vec![0usize; n];
+        for k in 0..n {
+            parent[k] = usize::MAX;
+            flag[k] = k;
+            lnz[k] = 0;
+            for p in ap[k]..ap[k + 1] {
+                let mut i = ai[p];
+                if i < k {
+                    while flag[i] != k {
+                        if parent[i] == usize::MAX {
+                            parent[i] = k;
+                        }
+                        lnz[i] += 1;
+                        flag[i] = k;
+                        i = parent[i];
+                    }
                 }
+            }
+        }
+        let mut l_indptr = Vec::with_capacity(n + 1);
+        l_indptr.push(0);
+        let mut l_nnz = 0usize;
+        for &count in &lnz {
+            l_nnz += count;
+            l_indptr.push(l_nnz);
+        }
+        let mut l_indices = vec![0u32; l_nnz];
+        let mut l_values = vec![0.0f64; l_nnz];
+        lnz.fill(0);
+
+        // Numerical LDL^T (Tim Davis' concise sparse LDL algorithm).  Only
+        // one copy of L is stored, and the pattern stack is driven by the
+        // elimination tree instead of row/column duplicate lists.
+        let mut pivots = vec![0.0f64; n];
+        let mut y = vec![0.0f64; n];
+        let mut pattern = vec![0usize; n];
+        let mut stack = vec![0usize; n];
+        flag.fill(usize::MAX);
+        for k in 0..n {
+            flag[k] = k;
+            let mut top = n;
+            for p in ap[k]..ap[k + 1] {
+                let i = ai[p];
+                y[i] += ax[p];
+                let mut len = 0usize;
+                let mut node = i;
+                while flag[node] != k {
+                    stack[len] = node;
+                    len += 1;
+                    flag[node] = k;
+                    node = parent[node];
+                }
+                while len > 0 {
+                    len -= 1;
+                    top -= 1;
+                    pattern[top] = stack[len];
+                }
+            }
+            pivots[k] = diagonal[perm[k]] + shift;
+            for index in top..n {
+                let i = pattern[index];
+                let yi = y[i];
+                y[i] = 0.0;
+                let start = l_indptr[i];
+                let end = start + lnz[i];
+                for (&row, &value) in l_indices[start..end]
+                    .iter()
+                    .zip(&l_values[start..end])
+                {
+                    y[row as usize] -= value * yi;
+                }
+                let l_ki = yi / pivots[i];
+                pivots[k] -= l_ki * yi;
+                l_indices[end] = k as u32;
+                l_values[end] = l_ki;
+                lnz[i] += 1;
+            }
+            if !pivots[k].is_finite() || pivots[k] <= threshold {
+                return Err(SolveError::Singular { dof: perm[k] });
             }
         }
         Ok(Self {
             n,
             perm,
-            l_columns,
-            l_rows,
+            l_indptr,
+            l_indices,
+            l_values,
             pivots,
         })
     }
@@ -457,25 +560,38 @@ impl Factorization {
         }
         let mut y = vec![0.0; n];
         for j in 0..n {
-            let mut sum = b[self.perm[j]];
-            for &(k, l_jk) in &self.l_rows[j] {
-                sum -= l_jk * y[k];
+            y[j] = b[self.perm[j]];
+        }
+        // Forward substitution L y = P b using column-oriented L.
+        for j in 0..n {
+            let yj = y[j];
+            let start = self.l_indptr[j];
+            let end = self.l_indptr[j + 1];
+            for (&row, &value) in self.l_indices[start..end]
+                .iter()
+                .zip(&self.l_values[start..end])
+            {
+                y[row as usize] -= value * yj;
             }
-            y[j] = sum;
         }
         for j in 0..n {
             y[j] /= self.pivots[j];
         }
-        let mut z = vec![0.0; n];
+        // Backward substitution L^T z = D^-1 y.
         for j in (0..n).rev() {
             let mut sum = y[j];
-            for &(i, l_ij) in &self.l_columns[j] {
-                sum -= l_ij * z[i];
+            let start = self.l_indptr[j];
+            let end = self.l_indptr[j + 1];
+            for (&row, &value) in self.l_indices[start..end]
+                .iter()
+                .zip(&self.l_values[start..end])
+            {
+                sum -= value * y[row as usize];
             }
-            z[j] = sum;
+            y[j] = sum;
         }
         for j in 0..n {
-            b[self.perm[j]] = z[j];
+            b[self.perm[j]] = y[j];
         }
         Ok(())
     }

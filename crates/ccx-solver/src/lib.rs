@@ -2015,6 +2015,10 @@ pub(crate) fn step_period(step: &Step) -> f64 {
 }
 
 /// Solver tuning knobs.
+/// Reduced-system size from which the linear driver first attempts the
+/// iterative solver (falling back to the sparse direct factor on failure).
+const CG_AUTO_THRESHOLD: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SolveOptions {
     /// Reduced systems up to this size use a dense Cholesky factorisation.
@@ -2322,9 +2326,30 @@ fn solve_step_with_beam(
         solve::solve_dense(&mut dense, reduced.len(), &mut rhs)?;
         rhs
     } else if reduced.len() <= opts.max_direct_dofs {
-        let reduced_matrix = reduced.reduced_sparse(matrix);
         let mut rhs = reduced.reduced_rhs(matrix, &f);
-        direct::solve_ldlt(&reduced_matrix, &mut rhs)?;
+        // On large 3-D systems Jacobi-CG reaches the requested residual in a
+        // fraction of the direct fill/factor time and memory.  Try it with a
+        // bounded iteration budget and fall back to the sparse direct factor
+        // if it does not converge quickly (e.g. badly conditioned contact).
+        let mut solved_by_cg = false;
+        if reduced.len() >= CG_AUTO_THRESHOLD {
+            let diag = reduced.jacobi_diagonal(matrix);
+            let budget = reduced.len().max(1000).min(solve::CG_MAX_ITERATIONS);
+            if let Ok(result) = solve::solve_cg_with_stats_limit(
+                |v| reduced.matvec(matrix, v),
+                &diag,
+                &rhs,
+                opts.tolerance,
+                budget,
+            ) {
+                rhs = result.solution;
+                solved_by_cg = true;
+            }
+        }
+        if !solved_by_cg {
+            let reduced_matrix = reduced.reduced_sparse(matrix);
+            direct::solve_ldlt(&reduced_matrix, &mut rhs)?;
+        }
         rhs
     } else {
         let rhs = reduced.reduced_rhs(matrix, &f);

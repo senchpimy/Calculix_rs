@@ -132,7 +132,7 @@ pub fn evaluate(kind: ShapeKind, xi: f64, eta: f64, zeta: f64) -> ShapeValues {
 /// allocation-free path used by the hot element routines; the hot families
 /// are evaluated directly into the slices and the remaining families fall
 /// back to [`evaluate`] plus a copy.
-pub(crate) fn evaluate_into(
+pub fn evaluate_into(
     kind: ShapeKind,
     xi: f64,
     eta: f64,

@@ -349,6 +349,21 @@ fn shape_at(kind: &Kind, q: &QuadPoint) -> ShapeValues {
     shape::evaluate(kind.shape, q.point[0], q.point[1], q.point[2])
 }
 
+/// Allocation-free variant of [`shape_at`] reusing a caller-owned buffer.
+fn shape_at_into(kind: &Kind, q: &QuadPoint, out: &mut ShapeValues) {
+    let nnode = kind.shape.nnode();
+    out.n.resize(nnode, 0.0);
+    out.d.resize(nnode, [0.0; 3]);
+    shape::evaluate_into(
+        kind.shape,
+        q.point[0],
+        q.point[1],
+        q.point[2],
+        &mut out.n,
+        &mut out.d,
+    );
+}
+
 /// `dN/dX` and `det J`.
 #[allow(clippy::needless_range_loop)]
 fn derivatives(
@@ -357,8 +372,23 @@ fn derivatives(
     shape: &ShapeValues,
     etype: &ElementType,
 ) -> Result<(Vec<[f64; 3]>, f64), SolveError> {
+    let mut dndx = Vec::new();
+    let det = derivatives_into(kind, coords, shape, etype, &mut dndx)?;
+    Ok((dndx, det))
+}
+
+/// [`derivatives`] writing into a caller-owned scratch buffer.
+#[allow(clippy::needless_range_loop)]
+fn derivatives_into(
+    kind: &Kind,
+    coords: &[[f64; 3]],
+    shape: &ShapeValues,
+    etype: &ElementType,
+    dndx: &mut Vec<[f64; 3]>,
+) -> Result<f64, SolveError> {
     let nnode = shape.len();
-    let mut dndx = vec![[0.0; 3]; nnode];
+    dndx.resize(nnode, [0.0; 3]);
+    dndx.fill([0.0; 3]);
     if kind.dim == 3 {
         let mut jac = [[0.0; 3]; 3];
         for (a, coord) in coords.iter().enumerate().take(nnode) {
@@ -386,7 +416,7 @@ fn derivatives(
                 }
             }
         }
-        Ok((dndx, det))
+        Ok(det)
     } else {
         let mut jac = [[0.0; 2]; 2];
         for (a, coord) in coords.iter().enumerate().take(nnode) {
@@ -414,7 +444,7 @@ fn derivatives(
                 }
             }
         }
-        Ok((dndx, det))
+        Ok(det)
     }
 }
 
@@ -484,67 +514,63 @@ fn small_engineering(f: &[[f64; 3]; 3]) -> [f64; 6] {
     ]
 }
 
-/// Strain-displacement matrix `B[component][local dof]` in
-/// `[11, 22, 33, 12, 13, 23]` order with engineering shear `g = 2E`.
+/// Strain-displacement matrix `B[row * n + local dof]` in
+/// `[11, 22, 33, 12, 13, 23]` order with engineering shear `g = 2E`, written
+/// into a caller-owned flat scratch buffer.
 #[allow(clippy::needless_range_loop)]
-fn b_matrix(
+fn b_matrix_into(
     element: &ElementSetup,
     shape: &ShapeValues,
     dndx: &[[f64; 3]],
     f: &[[f64; 3]; 3],
-) -> [Vec<f64>; 6] {
+    b: &mut [f64],
+) {
     let n = element.dofs.len();
     let nnode = element.coords.len();
     let nd = element.node_dofs;
-    let mut b = [
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-        vec![0.0; n],
-    ];
+    b[..6 * n].fill(0.0);
     match element.kind.family {
         Family::Solid => {
             for a in 0..nnode {
                 let g = dndx[a];
                 let i = a * 3;
-                b[0][i] = f[0][0] * g[0];
-                b[0][i + 1] = f[1][0] * g[0];
-                b[0][i + 2] = f[2][0] * g[0];
-                b[1][i] = f[0][1] * g[1];
-                b[1][i + 1] = f[1][1] * g[1];
-                b[1][i + 2] = f[2][1] * g[1];
-                b[2][i] = f[0][2] * g[2];
-                b[2][i + 1] = f[1][2] * g[2];
-                b[2][i + 2] = f[2][2] * g[2];
-                b[3][i] = f[0][0] * g[1] + f[0][1] * g[0];
-                b[3][i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
-                b[3][i + 2] = f[2][0] * g[1] + f[2][1] * g[0];
-                b[4][i] = f[0][0] * g[2] + f[0][2] * g[0];
-                b[4][i + 1] = f[1][0] * g[2] + f[1][2] * g[0];
-                b[4][i + 2] = f[2][0] * g[2] + f[2][2] * g[0];
-                b[5][i] = f[0][1] * g[2] + f[0][2] * g[1];
-                b[5][i + 1] = f[1][1] * g[2] + f[1][2] * g[1];
-                b[5][i + 2] = f[2][1] * g[2] + f[2][2] * g[1];
+                b[i] = f[0][0] * g[0];
+                b[i + 1] = f[1][0] * g[0];
+                b[i + 2] = f[2][0] * g[0];
+                b[n + i] = f[0][1] * g[1];
+                b[n + i + 1] = f[1][1] * g[1];
+                b[n + i + 2] = f[2][1] * g[1];
+                b[2 * n + i] = f[0][2] * g[2];
+                b[2 * n + i + 1] = f[1][2] * g[2];
+                b[2 * n + i + 2] = f[2][2] * g[2];
+                b[3 * n + i] = f[0][0] * g[1] + f[0][1] * g[0];
+                b[3 * n + i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
+                b[3 * n + i + 2] = f[2][0] * g[1] + f[2][1] * g[0];
+                b[4 * n + i] = f[0][0] * g[2] + f[0][2] * g[0];
+                b[4 * n + i + 1] = f[1][0] * g[2] + f[1][2] * g[0];
+                b[4 * n + i + 2] = f[2][0] * g[2] + f[2][2] * g[0];
+                b[5 * n + i] = f[0][1] * g[2] + f[0][2] * g[1];
+                b[5 * n + i + 1] = f[1][1] * g[2] + f[1][2] * g[1];
+                b[5 * n + i + 2] = f[2][1] * g[2] + f[2][2] * g[1];
             }
         }
         Family::PlaneStrain | Family::PlaneStress => {
             for a in 0..nnode {
                 let g = dndx[a];
                 let i = a * nd;
-                b[0][i] = f[0][0] * g[0];
-                b[0][i + 1] = f[1][0] * g[0];
-                b[1][i] = f[0][1] * g[1];
-                b[1][i + 1] = f[1][1] * g[1];
-                b[3][i] = f[0][0] * g[1] + f[0][1] * g[0];
-                b[3][i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
+                b[i] = f[0][0] * g[0];
+                b[i + 1] = f[1][0] * g[0];
+                b[n + i] = f[0][1] * g[1];
+                b[n + i + 1] = f[1][1] * g[1];
+                b[3 * n + i] = f[0][0] * g[1] + f[0][1] * g[0];
+                b[3 * n + i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
             }
             if element.kind.family == Family::PlaneStress {
                 // E33 chosen so that S33 = 0 (general anisotropic `D`).
                 let [c11, c22, c12] = element.plane_stress_coeff;
                 for i in 0..n {
-                    b[2][i] = c11 * b[0][i] + c22 * b[1][i] + c12 * b[3][i];
+                    b[2 * n + i] =
+                        c11 * b[i] + c22 * b[n + i] + c12 * b[3 * n + i];
                 }
             }
         }
@@ -559,35 +585,16 @@ fn b_matrix(
             for a in 0..nnode {
                 let g = dndx[a];
                 let i = a * nd;
-                b[0][i] = f[0][0] * g[0];
-                b[0][i + 1] = f[1][0] * g[0];
-                b[1][i] = f[0][1] * g[1];
-                b[1][i + 1] = f[1][1] * g[1];
-                b[2][i] = f[2][2] * shape.n[a] * inverse_radius;
-                b[3][i] = f[0][0] * g[1] + f[0][1] * g[0];
-                b[3][i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
+                b[i] = f[0][0] * g[0];
+                b[i + 1] = f[1][0] * g[0];
+                b[n + i] = f[0][1] * g[1];
+                b[n + i + 1] = f[1][1] * g[1];
+                b[2 * n + i] = f[2][2] * shape.n[a] * inverse_radius;
+                b[3 * n + i] = f[0][0] * g[1] + f[0][1] * g[0];
+                b[3 * n + i + 1] = f[1][0] * g[1] + f[1][1] * g[0];
             }
         }
     }
-    b
-}
-
-/// Scalar geometric stiffness `dN_a,k S_kl dN_b,l`.
-fn geometry_term(dndx: &[[f64; 3]], stress: &[f64; 6], a: usize, b: usize) -> f64 {
-    let s = [
-        [stress[0], stress[3], stress[4]],
-        [stress[3], stress[1], stress[5]],
-        [stress[4], stress[5], stress[2]],
-    ];
-    let ga = dndx[a];
-    let gb = dndx[b];
-    let mut sum = 0.0;
-    for k in 0..3 {
-        for l in 0..3 {
-            sum += ga[k] * s[k][l] * gb[l];
-        }
-    }
-    sum
 }
 
 // ---------------------------------------------------------------------------
@@ -2041,6 +2048,10 @@ struct NonlinearProblem<'a> {
     internal: Vec<f64>,
     nlgeom: bool,
     tangent_cache: Option<SparseMatrix>,
+    /// Whether the last assembled tangent had no unsymmetric element
+    /// contributions (so the symmetric sparse LDL^T factor is valid).
+    tangent_symmetric: bool,
+    tangent_asymmetry: f64,
     /// Point elements (springs, masses, dashpots) keep their linear
     /// stiffness `K u` inside a nonlinear step; CalculiX treats them
     /// linearly as well.
@@ -2093,6 +2104,8 @@ impl<'a> NonlinearProblem<'a> {
             internal: vec![0.0; ndof],
             nlgeom,
             tangent_cache: None,
+            tangent_symmetric: true,
+            tangent_asymmetry: 0.0,
             linear_elements,
             gap_elements,
             dof_to_node,
@@ -2111,17 +2124,35 @@ impl<'a> NonlinearProblem<'a> {
     fn assemble(&mut self, u: &[f64], tangent: bool) -> Result<(), SolveError> {
         let mut internal = vec![0.0; self.ndof];
         let mut matrix = tangent.then(|| SparseMatrix::new(self.ndof));
+        let mut all_symmetric = true;
+        let mut max_asymmetry = 0.0_f64;
+        let max_dofs = self
+            .context
+            .iter()
+            .map(|element| element.dofs.len())
+            .max()
+            .unwrap_or(0);
+        let mut ue = vec![0.0; max_dofs];
+        let mut fe = vec![0.0; max_dofs];
+        let mut ke = vec![0.0; max_dofs * max_dofs];
+        let mut b_buf = vec![0.0; 6 * max_dofs];
+        let mut db_buf = vec![0.0; 6 * max_dofs];
+        let mut shape_scratch = ShapeValues {
+            n: Vec::with_capacity(20),
+            d: Vec::with_capacity(20),
+        };
+        let mut dndx = Vec::with_capacity(20);
         for (element_index, element) in self.context.iter().enumerate() {
             if element.ips.is_empty() {
                 continue;
             }
             let n = element.dofs.len();
-            let mut ue = vec![0.0; n];
+            ue[..n].fill(0.0);
+            fe[..n].fill(0.0);
+            ke[..n * n].fill(0.0);
             for (a, &dof) in element.dofs.iter().enumerate() {
                 ue[a] = u.get(dof).copied().unwrap_or(0.0);
             }
-            let mut fe = vec![0.0; n];
-            let mut ke = vec![0.0; n * n];
             let mut point_failed = false;
             for (ip_index, q) in element.rule.iter().enumerate() {
                 if self.states.begin[element_index][ip_index].failed {
@@ -2137,15 +2168,21 @@ impl<'a> NonlinearProblem<'a> {
                     point_failed = true;
                     continue;
                 }
-                let shape = shape_at(&element.kind, q);
-                let (dndx, det) =
-                    derivatives(&element.kind, &element.coords, &shape, &element.etype)?;
+                shape_at_into(&element.kind, q, &mut shape_scratch);
+                let shape = &shape_scratch;
+                let det = derivatives_into(
+                    &element.kind,
+                    &element.coords,
+                    shape,
+                    &element.etype,
+                    &mut dndx,
+                )?;
                 let f = deformation_gradient(
                     &element.kind,
                     &element.coords,
-                    &ue,
+                    &ue[..n],
                     &dndx,
-                    &shape,
+                    shape,
                     element.node_dofs,
                 )?;
                 let g = if self.nlgeom {
@@ -2240,41 +2277,72 @@ impl<'a> NonlinearProblem<'a> {
                     energy: response.energy,
                     point,
                 };
-                let b = b_matrix(element, &shape, &dndx, &f);
+                b_matrix_into(element, shape, &dndx, &f, &mut b_buf);
+                let b = &b_buf[..6 * n];
                 for row in 0..6 {
                     let value = response.stress[row];
                     if value == 0.0 {
                         continue;
                     }
+                    let offset = row * n;
                     for a in 0..n {
-                        if b[row][a] != 0.0 {
-                            fe[a] += b[row][a] * value * weight;
+                        let ba = b[offset + a];
+                        if ba != 0.0 {
+                            fe[a] += ba * value * weight;
                         }
                     }
                 }
                 if tangent {
-                    for i in 0..n {
-                        for j in 0..n {
-                            let mut sum = 0.0;
-                            for r in 0..6 {
-                                let br = b[r][i];
-                                if br == 0.0 {
-                                    continue;
-                                }
-                                for c in 0..6 {
-                                    let bc = b[c][j];
-                                    if bc != 0.0 {
-                                        sum += br * response.tangent[r][c] * bc;
-                                    }
-                                }
+                    // `D * B` once, then the rank-6 update `B^T * (D * B)`
+                    // with contiguous rows (6*n^2 operations instead of
+                    // 36*n^2 and auto-vectorisable inner loops).
+                    db_buf[..6 * n].fill(0.0);
+                    for r in 0..6 {
+                        let db_row = &mut db_buf[r * n..(r + 1) * n];
+                        let tangent_row = &response.tangent[r];
+                        for c in 0..6 {
+                            let factor = tangent_row[c];
+                            if factor == 0.0 {
+                                continue;
                             }
-                            ke[i * n + j] += sum * weight;
+                            let b_row = &b_buf[c * n..(c + 1) * n];
+                            for j in 0..n {
+                                db_row[j] += factor * b_row[j];
+                            }
+                        }
+                    }
+                    for r in 0..6 {
+                        let db_row = &db_buf[r * n..(r + 1) * n];
+                        let b_row = &b_buf[r * n..(r + 1) * n];
+                        for i in 0..n {
+                            let scale = b_row[i] * weight;
+                            if scale == 0.0 {
+                                continue;
+                            }
+                            let ke_row = &mut ke[i * n..(i + 1) * n];
+                            for j in 0..n {
+                                ke_row[j] += scale * db_row[j];
+                            }
                         }
                     }
                     if self.nlgeom {
+                        let s = [
+                            [response.stress[0], response.stress[3], response.stress[4]],
+                            [response.stress[3], response.stress[1], response.stress[5]],
+                            [response.stress[4], response.stress[5], response.stress[2]],
+                        ];
                         for a in 0..element.coords.len() {
+                            let ga = dndx[a];
+                            let mut h = [0.0; 3];
+                            for k in 0..3 {
+                                for l in 0..3 {
+                                    h[l] += ga[k] * s[k][l];
+                                }
+                            }
                             for c in 0..element.coords.len() {
-                                let value = geometry_term(&dndx, &response.stress, a, c) * weight;
+                                let gb = dndx[c];
+                                let value = (h[0] * gb[0] + h[1] * gb[1] + h[2] * gb[2])
+                                    * weight;
                                 for d in 0..element.node_dofs {
                                     ke[(a * element.node_dofs + d) * n
                                         + c * element.node_dofs
@@ -2286,8 +2354,10 @@ impl<'a> NonlinearProblem<'a> {
                 }
             }
             if point_failed {
-                fe.iter_mut().for_each(|value| *value = 0.0);
-                ke.iter_mut().for_each(|value| *value *= 1.0e-6);
+                fe[..n].fill(0.0);
+                for value in &mut ke[..n * n] {
+                    *value *= 1.0e-6;
+                }
                 for snapshot in &mut self.states.last[element_index] {
                     snapshot.state.failed = true;
                     snapshot.stress = [0.0; 6];
@@ -2302,16 +2372,18 @@ impl<'a> NonlinearProblem<'a> {
                     for b in (a + 1)..n {
                         let left = ke[a * n + b];
                         let right = ke[b * n + a];
-                        if (left - right).abs() > 1.0e-10 * (1.0 + left.abs().max(right.abs())) {
+                        let symmetry_tolerance =
+                            1.0e-10 * (1.0 + left.abs().max(right.abs()));
+                        let difference = (left - right).abs();
+                        if difference > symmetry_tolerance {
                             asymmetric = true;
-                            break;
+                            let ratio = difference / (1.0 + left.abs().max(right.abs()));
+                            max_asymmetry = max_asymmetry.max(ratio);
                         }
-                    }
-                    if asymmetric {
-                        break;
                     }
                 }
                 if asymmetric {
+                    all_symmetric = false;
                     for (a, &dof_a) in element.dofs.iter().enumerate() {
                         for (b, &dof_b) in element.dofs.iter().enumerate() {
                             let value = ke[a * n + b];
@@ -2415,6 +2487,9 @@ impl<'a> NonlinearProblem<'a> {
                 }
             }
             if let Some(matrix) = matrix.as_mut() {
+                if !forces.tangent.is_empty() {
+                    all_symmetric = false;
+                }
                 for &(row_node, col_node, block) in &forces.tangent {
                     let (Some(row_dofs), Some(col_dofs)) =
                         (node_dof.get(row_node), node_dof.get(col_node))
@@ -2439,6 +2514,8 @@ impl<'a> NonlinearProblem<'a> {
         }
         if let Some(matrix) = matrix.as_mut() {
             matrix.finish();
+            self.tangent_symmetric = all_symmetric;
+            self.tangent_asymmetry = max_asymmetry;
         }
         self.internal = internal;
         if let Some(matrix) = matrix {
@@ -2807,6 +2884,49 @@ impl NewtonProblem<'_, '_> {
         }
         Ok(reduced)
     }
+
+    /// Assemble the tangent once and return either its sparse reduced form
+    /// (when it is symmetric and the system is large enough) or its dense
+    /// reduced form (for small/unsymmetric tangents).
+    fn tangent_hybrid(
+        &mut self,
+        q: &[f64],
+        prefer_sparse: bool,
+    ) -> Result<(Option<SparseMatrix>, Option<Vec<f64>>), NlError> {
+        let u = self.problem.full_displacement(q);
+        if let Err(error) = self.problem.assemble(&u, true) {
+            self.failure = Some(error);
+            return Err(NlError::NonFinite {
+                context: "nonlinear element assembly",
+            });
+        }
+        let matrix = self
+            .problem
+            .tangent_cache
+            .as_ref()
+            .ok_or(NlError::NonFinite {
+                context: "the tangent matrix",
+            })?;
+        if prefer_sparse && self.problem.tangent_asymmetry <= 1.0e-3 {
+            let mut reduced = self.problem.reduced.reduced_sparse(matrix);
+            if self.problem.regularization > 0.0 {
+                reduced.regularize_diagonal(self.problem.regularization);
+            }
+            return Ok((Some(reduced), None));
+        }
+        let mut dense = self.problem.reduced.dense_matrix(matrix);
+        if self.problem.regularization > 0.0 {
+            let n = self.problem.reduced.len();
+            let max = (0..n)
+                .map(|i| dense[i * n + i].abs())
+                .fold(0.0_f64, f64::max);
+            let epsilon = self.problem.regularization * max.max(1.0);
+            for i in 0..n {
+                dense[i * n + i] += epsilon;
+            }
+        }
+        Ok((None, Some(dense)))
+    }
 }
 
 /// Dense Gaussian elimination with partial pivoting (row-major `a`).
@@ -2830,37 +2950,42 @@ fn solve_dense_lu(mut a: Vec<f64>, mut b: Vec<f64>, n: usize) -> Option<Vec<f64>
             return None;
         }
         if pivot != col {
-            for k in 0..n {
-                a.swap(col * n + k, pivot * n + k);
-            }
+            let (upper, lower) = a.split_at_mut(pivot * n);
+            let col_row = &mut upper[col * n..(col + 1) * n];
+            let pivot_row = &mut lower[..n];
+            col_row.swap_with_slice(pivot_row);
             b.swap(col, pivot);
         }
         let diagonal = a[col * n + col];
-        for row in (col + 1)..n {
-            let factor = a[row * n + col] / diagonal;
+        let pivot_rhs = b[col];
+        let (before, rest) = a.split_at_mut((col + 1) * n);
+        let pivot_row = &before[col * n..(col + 1) * n];
+        let pivot_tail = &pivot_row[col + 1..];
+        for (r, row) in rest.chunks_exact_mut(n).enumerate() {
+            let factor = row[col] / diagonal;
             if factor == 0.0 {
                 continue;
             }
-            a[row * n + col] = 0.0;
-            for k in (col + 1)..n {
-                a[row * n + k] -= factor * a[col * n + k];
+            row[col] = 0.0;
+            for (value, pivot_value) in row[col + 1..].iter_mut().zip(pivot_tail) {
+                *value -= factor * pivot_value;
             }
-            b[row] -= factor * b[col];
+            b[col + 1 + r] -= factor * pivot_rhs;
         }
     }
-    let mut x = vec![0.0; n];
     for row in (0..n).rev() {
+        let row_slice = &a[row * n..(row + 1) * n];
         let mut sum = b[row];
-        for col in (row + 1)..n {
-            sum -= a[row * n + col] * x[col];
+        for (col, value) in row_slice.iter().enumerate().skip(row + 1) {
+            sum -= value * b[col];
         }
-        let diagonal = a[row * n + row];
+        let diagonal = row_slice[row];
         if diagonal == 0.0 || !diagonal.is_finite() {
             return None;
         }
-        x[row] = sum / diagonal;
+        b[row] = sum / diagonal;
     }
-    Some(x)
+    Some(b)
 }
 
 /// Dense Newton iteration with error-tolerant backtracking line search.
@@ -2897,21 +3022,52 @@ fn solve_dense_newton(
         });
     }
     for iteration in 1..=opts.max_iter {
-        let matrix = problem.tangent(&u)?;
         let rhs: Vec<f64> = residual.iter().map(|v| -v).collect();
-        let rhs = match solve_dense_lu(matrix.clone(), rhs.clone(), n) {
-            Some(solution) => solution,
-            None => {
-                let max_diagonal = (0..n)
-                    .map(|i| matrix[i * n + i].abs())
-                    .fold(0.0_f64, f64::max);
-                let mut regularized = matrix.clone();
-                let epsilon = max_diagonal.max(1.0) * 1.0e-10;
-                for i in 0..n {
-                    regularized[i * n + i] += epsilon;
+        // For medium/large symmetric tangents try the sparse LDL^T factor
+        // first; if the tangent is unsymmetric or indefinite fall back to the
+        // pivoted dense factorisation below.
+        let mut dense_opt = None;
+        let mut sparse_solution = None;
+        if n > 512 {
+            let (sparse_opt, dense) = problem.tangent_hybrid(&u, true)?;
+            if let Some(sparse) = sparse_opt {
+                let mut sparse_rhs = rhs.clone();
+                let regularization = problem.problem.regularization;
+                let factor = if regularization > 0.0 {
+                    crate::direct::Factorization::factor_regularized(&sparse, regularization)
+                } else {
+                    crate::direct::Factorization::factor(&sparse)
+                };
+                if let Ok(factor) = factor
+                    && factor.solve(&mut sparse_rhs).is_ok()
+                {
+                    sparse_solution = Some(sparse_rhs);
                 }
-                solve_dense_lu(regularized, rhs, n)
-                    .ok_or(NlError::SingularJacobian { iteration })?
+            } else {
+                dense_opt = dense;
+            }
+        }
+        let rhs = if let Some(solution) = sparse_solution {
+            solution
+        } else {
+            let matrix = match dense_opt {
+                Some(matrix) => matrix,
+                None => problem.tangent(&u)?,
+            };
+            match solve_dense_lu(matrix.clone(), rhs.clone(), n) {
+                Some(solution) => solution,
+                None => {
+                    let max_diagonal = (0..n)
+                        .map(|i| matrix[i * n + i].abs())
+                        .fold(0.0_f64, f64::max);
+                    let mut regularized = matrix;
+                    let epsilon = max_diagonal.max(1.0) * 1.0e-10;
+                    for i in 0..n {
+                        regularized[i * n + i] += epsilon;
+                    }
+                    solve_dense_lu(regularized, rhs, n)
+                        .ok_or(NlError::SingularJacobian { iteration })?
+                }
             }
         };
         if rhs.iter().any(|v| !v.is_finite()) {
@@ -3064,17 +3220,23 @@ fn solve_sparse_newton(
         let mut rhs: Vec<f64> = residual.iter().map(|v| -v).collect();
         if n <= solve_options.max_direct_dofs {
             if let Some(matrix) = &matrix {
-                let factor = if problem.problem.regularization > 0.0 {
-                    crate::direct::Factorization::factor_regularized(
-                        matrix,
-                        problem.problem.regularization,
-                    )
+                let regularization = problem.problem.regularization;
+                if let Some(existing) = factorization.as_mut()
+                    && existing.n() == matrix.n()
+                {
+                    if existing.refactor(matrix, regularization).is_err() {
+                        return Err(NlError::SingularJacobian { iteration });
+                    }
                 } else {
-                    crate::direct::Factorization::factor(matrix)
-                };
-                match factor {
-                    Ok(factor) => factorization = Some(factor),
-                    Err(_) => return Err(NlError::SingularJacobian { iteration }),
+                    let factor = if regularization > 0.0 {
+                        crate::direct::Factorization::factor_regularized(matrix, regularization)
+                    } else {
+                        crate::direct::Factorization::factor(matrix)
+                    };
+                    match factor {
+                        Ok(factor) => factorization = Some(factor),
+                        Err(_) => return Err(NlError::SingularJacobian { iteration }),
+                    }
                 }
             }
             factorization
