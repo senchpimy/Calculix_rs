@@ -896,6 +896,41 @@ impl ReducedSystem {
         reduced
     }
 
+    /// General (possibly nonsymmetric) sparse reduced matrix `T^T K T`.
+    pub fn reduced_sparse_general(&self, matrix: &SparseMatrix) -> SparseMatrix {
+        let size = self.indep.len();
+        let mut reduced = SparseMatrix::new(size);
+        if size == 0 {
+            reduced.finish();
+            return reduced;
+        }
+        let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); self.free.len()];
+        for (column, entries) in self.columns.iter().enumerate() {
+            for &(position, coefficient) in entries {
+                rows[position].push((column, coefficient));
+            }
+        }
+        for i in 0..size {
+            for &(position_i, coefficient_i) in &self.columns[i] {
+                let dof_i = self.free[position_i];
+                for (dof_j, value) in matrix.row(dof_i) {
+                    let position_j = self.free_pos[dof_j];
+                    if position_j == usize::MAX {
+                        continue;
+                    }
+                    for &(j, coefficient_j) in &rows[position_j] {
+                        let entry = coefficient_i * coefficient_j * value;
+                        if entry != 0.0 {
+                            reduced.add_unsymmetric(i, j, entry);
+                        }
+                    }
+                }
+            }
+        }
+        reduced.finish();
+        reduced
+    }
+
     /// Matrix-free product `(T^T K T) q`, used by the iterative solver.
     pub fn matvec(&self, matrix: &SparseMatrix, q: &[f64]) -> Vec<f64> {
         let mut full = vec![0.0; self.ndof];

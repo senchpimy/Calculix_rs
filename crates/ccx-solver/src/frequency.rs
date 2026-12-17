@@ -37,6 +37,7 @@
 use ccx_dynamics::{EigenOptions, Mode, generalized_eigen};
 use ccx_model::{Model, Procedure, Step};
 
+use crate::spooles::SpoolesFactor;
 use crate::{
     SolveError, SparseMatrix, assembly,
     constraints::{ReducedSystem, build_constraints},
@@ -429,6 +430,45 @@ fn sparse_reduced_mass(matrix: &SparseMatrix, reduced: &ReducedSystem) -> Sparse
 /// column and every iteration); the Rayleigh–Ritz problem is the small
 /// `block × block` system.  This replaces the dense `generalized_eigen` for
 /// the large models (`segment`, `rotor`, ...).
+enum SubspaceFactor {
+    Spooles(SpoolesFactor),
+    Rust(Factorization),
+}
+
+impl SubspaceFactor {
+    fn solve(&self, rhs: &mut [f64]) -> Result<(), SolveError> {
+        match self {
+            Self::Spooles(factor) => factor.solve(rhs),
+            Self::Rust(factor) => factor.solve(rhs),
+        }
+    }
+}
+
+fn try_spooles_factor(k: &SparseMatrix) -> Option<SpoolesFactor> {
+    let factor = SpoolesFactor::factor_auto(k).ok()?;
+    let n = k.n();
+    if n == 0 {
+        return Some(factor);
+    }
+    let rhs = vec![1.0; n];
+    let mut solution = rhs.clone();
+    factor.solve(&mut solution).ok()?;
+    if solution.iter().any(|value| !value.is_finite()) {
+        return None;
+    }
+    let check = k.mul(&solution);
+    let residual = check
+        .iter()
+        .zip(&rhs)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    if residual <= 1.0e-8 * (1.0 + rhs.iter().fold(0.0_f64, |a, b| a.max(b.abs()))) {
+        Some(factor)
+    } else {
+        None
+    }
+}
+
 fn subspace_modes(k: &SparseMatrix, m: &SparseMatrix, nev: usize) -> Result<Vec<Mode>, SolveError> {
     let n = k.n();
     if n == 0 || nev == 0 {
@@ -438,17 +478,21 @@ fn subspace_modes(k: &SparseMatrix, m: &SparseMatrix, nev: usize) -> Result<Vec<
     // `K + σ I` with σ = its largest diagonal: the eigenvectors are unchanged
     // and the shifted factor is positive definite even when the reduced
     // cyclic-symmetry/free-free `K` is singular.
-    let factor = match Factorization::factor(k) {
-        Ok(factor) => factor,
-        Err(_) => {
-            let mut regularized = None;
-            for shift in [1.0e-8, 1.0e-6, 1.0e-4, 1.0e-2, 1.0] {
-                if let Ok(factor) = Factorization::factor_regularized(k, shift) {
-                    regularized = Some(factor);
-                    break;
+    let factor = if let Some(factor) = try_spooles_factor(k) {
+        SubspaceFactor::Spooles(factor)
+    } else {
+        match Factorization::factor(k) {
+            Ok(factor) => SubspaceFactor::Rust(factor),
+            Err(_) => {
+                let mut regularized = None;
+                for shift in [1.0e-8, 1.0e-6, 1.0e-4, 1.0e-2, 1.0] {
+                    if let Ok(factor) = Factorization::factor_regularized(k, shift) {
+                        regularized = Some(factor);
+                        break;
+                    }
                 }
+                SubspaceFactor::Rust(regularized.ok_or(SolveError::Singular { dof: 0 })?)
             }
-            regularized.ok_or(SolveError::Singular { dof: 0 })?
         }
     };
     let mut state = 0x2545_f491_4f6c_dd1du64;

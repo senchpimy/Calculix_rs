@@ -21,7 +21,9 @@ use ccx_model::{
 
 use crate::error::ParseError;
 use crate::keywords::{Keyword, Params};
-use crate::lexer::{Loc, SourceLine, fields, fields_keep_empty, normalize_name, parse_f64};
+use crate::lexer::{
+    Loc, SourceLine, fields, fields_keep_empty, fields_ref_into, normalize_name, parse_f64,
+};
 
 /// One keyword together with the data lines that follow it.
 struct Block {
@@ -66,6 +68,13 @@ pub fn parse(lines: Vec<SourceLine>) -> Result<(ccx_model::Model, Vec<String>), 
         pending_coupling: None,
         pending_change: None,
     };
+    let element_count: usize = blocks
+        .iter()
+        .filter(|block| Keyword::parse(&block.keyword) == Keyword::Element)
+        .map(|block| block.data.len())
+        .sum();
+    parser.model.elements.reserve(element_count);
+    parser.model.element_map.reserve(element_count);
     for block in &blocks {
         parser.handle(block)?;
     }
@@ -134,17 +143,25 @@ fn prescan_three_dimensional(blocks: &[Block]) -> bool {
 /// and lets an `*ELEMENT` reference a node defined further down the deck.
 fn prescan_nodes(blocks: &[Block]) -> Result<ccx_model::Model, ParseError> {
     let mut model = ccx_model::Model::new();
+    let node_count: usize = blocks
+        .iter()
+        .filter(|block| Keyword::parse(&block.keyword) == Keyword::Node)
+        .map(|block| block.data.len())
+        .sum();
+    model.nodes.reserve(node_count);
+    model.node_map.reserve(node_count);
+    let mut fields_buf: Vec<&str> = Vec::new();
     for block in blocks {
         if Keyword::parse(&block.keyword) != Keyword::Node {
             continue;
         }
         for line in &block.data {
-            let f = fields(&line.text);
-            if f.is_empty() {
+            fields_ref_into(&line.text, &mut fields_buf);
+            if fields_buf.is_empty() {
                 continue;
             }
             let loc = line.loc();
-            let id = parse_i32(&f[0], &loc, "node id")?;
+            let id = parse_i32(fields_buf[0], &loc, "node id")?;
             model
                 .add_node(id, [0.0; 3])
                 .map_err(|e| loc.error(e.to_string()))?;
@@ -981,15 +998,17 @@ impl Parser {
 
     fn nodes(&mut self, block: &Block) -> Result<(), ParseError> {
         let mut indices = Vec::with_capacity(block.data.len());
+        let mut fields_buf: Vec<&str> = Vec::new();
         for line in &block.data {
-            let f = fields(&line.text);
+            fields_ref_into(&line.text, &mut fields_buf);
+            let f = &fields_buf;
             if f.is_empty() {
                 continue;
             }
             let loc = line.loc();
             // `../src/nodes.f`: a missing coordinate is zero (`planestress3`
             // has a bare `1` line for the node at the origin).
-            let id = parse_i32(&f[0], &loc, "node id")?;
+            let id = parse_i32(f[0], &loc, "node id")?;
             let x = match f.get(1) {
                 Some(value) => parse_coord(value, &loc)?,
                 None => 0.0,
@@ -1109,15 +1128,18 @@ impl Parser {
         // the next line.
         let mut indices = Vec::new();
         let mut lines = block.data.iter();
+        let mut fields_buf: Vec<&str> = Vec::new();
+        let mut next_fields_buf: Vec<&str> = Vec::new();
         while let Some(line) = lines.next() {
-            let f = fields(&line.text);
+            fields_ref_into(&line.text, &mut fields_buf);
+            let f = &fields_buf;
             if f.is_empty() {
                 continue;
             }
             let loc = line.loc();
-            let id = parse_i32(&f[0], &loc, "element id")?;
+            let id = parse_i32(f[0], &loc, "element id")?;
 
-            let mut nodes = Vec::new();
+            let mut nodes = Vec::with_capacity(expected.max(4));
             let mut failed = None;
             if expected == 0 {
                 // Unknown element type: the node count is unknown (`US3`,
@@ -1142,12 +1164,12 @@ impl Parser {
                             "element {id} needs {expected} nodes but the data ended early"
                         )));
                     };
-                    let next_fields = fields(&next.text);
-                    if next_fields.is_empty() {
+                    fields_ref_into(&next.text, &mut next_fields_buf);
+                    if next_fields_buf.is_empty() {
                         continue;
                     }
                     let next_loc = next.loc();
-                    for token in &next_fields {
+                    for token in &next_fields_buf {
                         if nodes.len() == expected {
                             break;
                         }
@@ -5808,8 +5830,12 @@ enum ScalarProperty {
 
 /// Add indices to a set, preserving order and skipping duplicates.
 fn add_indices(set: &mut Vec<usize>, indices: impl IntoIterator<Item = usize>) {
+    // Deduplicate in linear time with a hash set: the old `Vec::contains`
+    // loop was O(n²) for large `NSET`/`ELSET` blocks (e.g. `EALL` with 100k
+    // elements), dominating deck parsing time.
+    let mut seen: std::collections::HashSet<usize> = set.iter().copied().collect();
     for index in indices {
-        if !set.contains(&index) {
+        if seen.insert(index) {
             set.push(index);
         }
     }

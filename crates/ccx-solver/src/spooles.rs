@@ -183,6 +183,33 @@ unsafe extern "C" {
     fn DenseMtx_free(mtx: *mut DenseMtx);
 }
 
+/// Check whether a finished CSR matrix is symmetric within round-off.
+fn matrix_is_symmetric(matrix: &SparseMatrix) -> bool {
+    let (indptr, indices, values) = matrix.csr();
+    let n = matrix.n();
+    if indptr.len() < n + 1 {
+        return false;
+    }
+    for row in 0..n {
+        for k in indptr[row]..indptr[row + 1] {
+            let col = indices[k];
+            if col > row {
+                let start = indptr[col];
+                let end = indptr[col + 1];
+                let Ok(pos) = indices[start..end].binary_search(&row) else {
+                    return false;
+                };
+                let other = values[start + pos];
+                let value = values[k];
+                if (value - other).abs() > 1.0e-10 * (1.0 + value.abs().max(other.abs())) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 /// Reusable SPOOLES factorisation of a real symmetric sparse matrix.
 pub struct SpoolesFactor {
     n: usize,
@@ -196,6 +223,23 @@ pub struct SpoolesFactor {
 unsafe impl Send for SpoolesFactor {}
 
 impl SpoolesFactor {
+    /// Matrix dimension of this factorisation.
+    pub fn n(&self) -> usize {
+        self.n
+    }
+
+    /// Factor a finished real matrix, choosing symmetric or nonsymmetric
+    /// SPOOLES input from the matrix values.
+    pub fn factor_auto(matrix: &SparseMatrix) -> Result<Self, SolveError> {
+        let n = matrix.n();
+        if n == 0 {
+            return Err(SolveError::Singular { dof: 0 });
+        }
+        let symmetric = matrix_is_symmetric(matrix);
+        let map: Vec<usize> = (0..n).collect();
+        Self::factor_mapped(matrix, &map, n, symmetric)
+    }
+
     /// Factor the principal submatrix on `indep` without materialising a
     /// separate reduced sparse matrix.
     pub fn factor_subset(matrix: &SparseMatrix, indep: &[usize]) -> Result<Self, SolveError> {
@@ -206,13 +250,14 @@ impl SpoolesFactor {
         for (local, &global) in indep.iter().enumerate() {
             map[global] = local;
         }
-        Self::factor_mapped(matrix, &map, indep.len())
+        Self::factor_mapped(matrix, &map, indep.len(), true)
     }
 
     fn factor_mapped(
         matrix: &SparseMatrix,
         map: &[usize],
         n: usize,
+        symmetric: bool,
     ) -> Result<Self, SolveError> {
         if n == 0 {
             return Err(SolveError::Singular { dof: 0 });
@@ -238,7 +283,7 @@ impl SpoolesFactor {
             }
             for k in indptr[row]..indptr[row + 1] {
                 let local_col = map[indices[k]];
-                if local_col != usize::MAX && local_col <= local_row {
+                if local_col != usize::MAX && (!symmetric || local_col <= local_row) {
                     nent += 1;
                 }
             }
@@ -260,7 +305,7 @@ impl SpoolesFactor {
                 }
                 for k in indptr[row]..indptr[row + 1] {
                     let local_col = map[indices[k]];
-                    if local_col != usize::MAX && local_col <= local_row {
+                    if local_col != usize::MAX && (!symmetric || local_col <= local_row) {
                         InpMtx_inputRealEntry(
                             mtx,
                             local_row as i32,
@@ -301,7 +346,9 @@ impl SpoolesFactor {
             let old_to_new_entries = IV_entries(old_to_new);
             ETree_permuteVertices(etree, old_to_new);
             InpMtx_permute(mtx, old_to_new_entries, old_to_new_entries);
-            InpMtx_mapToUpperTriangle(mtx);
+            if symmetric {
+                InpMtx_mapToUpperTriangle(mtx);
+            }
             InpMtx_changeCoordType(mtx, INPMTX_BY_CHEVRONS);
             InpMtx_changeStorageMode(mtx, INPMTX_BY_VECTORS);
             let symbfac = SymbFac_initFromInpMtx(etree, mtx);
@@ -314,7 +361,7 @@ impl SpoolesFactor {
                 etree,
                 symbfac,
                 SPOOLES_REAL,
-                0, // symmetric
+                if symmetric { 0 } else { 2 },
                 FRONTMTX_DENSE_FRONTS,
                 SPOOLES_PIVOTING,
                 NO_LOCK,
@@ -417,5 +464,31 @@ impl Drop for SpoolesFactor {
             SubMtxManager_free(self.manager);
             ETree_free(self.etree);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::needless_range_loop)]
+    fn spooles_solves_nonsymmetric_small() {
+        let mut m = SparseMatrix::new(3);
+        let a = [[4.0, 2.0, 0.0], [1.0, 5.0, 1.0], [0.0, 2.0, 6.0]];
+        for i in 0..3 {
+            for j in 0..3 {
+                m.add_unsymmetric(i, j, a[i][j]);
+            }
+        }
+        m.finish();
+        let x = [1.0, -2.0, 3.0];
+        let mut b = vec![0.0; 3];
+        for i in 0..3 {
+            for j in 0..3 { b[i] += a[i][j] * x[j]; }
+        }
+        let factor = SpoolesFactor::factor_auto(&m).expect("factor");
+        factor.solve(&mut b).expect("solve");
+        for i in 0..3 { assert!((b[i]-x[i]).abs() < 1e-9, "{b:?}"); }
     }
 }

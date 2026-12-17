@@ -2906,8 +2906,12 @@ impl NewtonProblem<'_, '_> {
             .ok_or(NlError::NonFinite {
                 context: "the tangent matrix",
             })?;
-        if prefer_sparse && self.problem.tangent_asymmetry <= 1.0e-3 {
-            let mut reduced = self.problem.reduced.reduced_sparse(matrix);
+        if prefer_sparse {
+            let mut reduced = if self.problem.tangent_asymmetry <= 1.0e-3 {
+                self.problem.reduced.reduced_sparse(matrix)
+            } else {
+                self.problem.reduced.reduced_sparse_general(matrix)
+            };
             if self.problem.regularization > 0.0 {
                 reduced.regularize_diagonal(self.problem.regularization);
             }
@@ -3032,12 +3036,7 @@ fn solve_dense_newton(
             if let Some(sparse) = sparse_opt {
                 let mut sparse_rhs = rhs.clone();
                 let regularization = problem.problem.regularization;
-                let factor = if regularization > 0.0 {
-                    crate::direct::Factorization::factor_regularized(&sparse, regularization)
-                } else {
-                    crate::direct::Factorization::factor(&sparse)
-                };
-                if let Ok(factor) = factor
+                if let Ok(factor) = SparseFactor::factor(&sparse, regularization)
                     && factor.solve(&mut sparse_rhs).is_ok()
                 {
                     sparse_solution = Some(sparse_rhs);
@@ -3174,6 +3173,61 @@ fn solve_dense_newton(
     })
 }
 
+enum SparseFactor {
+    Spooles(crate::spooles::SpoolesFactor),
+    Rust(crate::direct::Factorization),
+}
+
+impl SparseFactor {
+    fn factor(matrix: &SparseMatrix, regularization: f64) -> Result<Self, SolveError> {
+        if regularization <= 0.0
+            && let Ok(factor) = crate::spooles::SpoolesFactor::factor_auto(matrix)
+        {
+            return Ok(Self::Spooles(factor));
+        }
+        let factor = if regularization > 0.0 {
+            crate::direct::Factorization::factor_regularized(matrix, regularization)?
+        } else {
+            crate::direct::Factorization::factor(matrix)?
+        };
+        Ok(Self::Rust(factor))
+    }
+
+    fn solve(&self, rhs: &mut [f64]) -> Result<(), SolveError> {
+        match self {
+            Self::Spooles(factor) => factor.solve(rhs),
+            Self::Rust(factor) => factor.solve(rhs),
+        }
+    }
+
+    fn n(&self) -> usize {
+        match self {
+            Self::Spooles(factor) => factor.n(),
+            Self::Rust(factor) => factor.n(),
+        }
+    }
+
+    fn refactor(
+        &mut self,
+        matrix: &SparseMatrix,
+        regularization: f64,
+    ) -> Result<(), SolveError> {
+        if regularization <= 0.0
+            && let Ok(factor) = crate::spooles::SpoolesFactor::factor_auto(matrix)
+        {
+            *self = Self::Spooles(factor);
+            return Ok(());
+        }
+        match self {
+            Self::Rust(factor) => factor.refactor(matrix, regularization),
+            Self::Spooles(_) => {
+                *self = Self::factor(matrix, regularization)?;
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Newton iteration for reduced systems above the dense limit.
 ///
 /// The residual, convergence test and line search are exactly those of
@@ -3209,7 +3263,7 @@ fn solve_sparse_newton(
             history,
         });
     }
-    let mut factorization: Option<crate::direct::Factorization> = None;
+    let mut factorization: Option<SparseFactor> = None;
     for iteration in 1..=opts.max_iter {
         let matrix = if opts.modified && factorization.is_some() {
             None
@@ -3227,12 +3281,7 @@ fn solve_sparse_newton(
                         return Err(NlError::SingularJacobian { iteration });
                     }
                 } else {
-                    let factor = if regularization > 0.0 {
-                        crate::direct::Factorization::factor_regularized(matrix, regularization)
-                    } else {
-                        crate::direct::Factorization::factor(matrix)
-                    };
-                    match factor {
+                    match SparseFactor::factor(matrix, regularization) {
                         Ok(factor) => factorization = Some(factor),
                         Err(_) => return Err(NlError::SingularJacobian { iteration }),
                     }
@@ -3262,14 +3311,12 @@ fn solve_sparse_newton(
             // state change.  Rebuild the tangent and retry once.
             if n <= solve_options.max_direct_dofs {
                 let fresh = problem.tangent_sparse(&u)?;
-                let factor = match crate::direct::Factorization::factor(&fresh) {
+                let factor = match SparseFactor::factor(&fresh, 0.0) {
                     Ok(factor) => factor,
-                    Err(_) => {
-                        match crate::direct::Factorization::factor_regularized(&fresh, 1.0e-8) {
-                            Ok(factor) => factor,
-                            Err(_) => return Err(NlError::SingularJacobian { iteration }),
-                        }
-                    }
+                    Err(_) => match SparseFactor::factor(&fresh, 1.0e-8) {
+                        Ok(factor) => factor,
+                        Err(_) => return Err(NlError::SingularJacobian { iteration }),
+                    },
                 };
                 factorization = Some(factor);
                 let mut fresh_rhs: Vec<f64> = residual.iter().map(|v| -v).collect();

@@ -68,6 +68,27 @@ pub fn fields(line: &str) -> Vec<String> {
     }
 }
 
+/// Split a data line into borrowed field slices, reusing caller storage.
+///
+/// This is the allocation-free variant of [`fields`] for the hot `*NODE` and
+/// `*ELEMENT` readers.
+pub fn fields_ref_into<'a>(line: &'a str, out: &mut Vec<&'a str>) {
+    out.clear();
+    let text = line.trim();
+    if text.is_empty() {
+        return;
+    }
+    if text.contains(',') {
+        out.extend(
+            text.split(',')
+                .map(str::trim)
+                .filter(|field| !field.is_empty()),
+        );
+    } else {
+        out.extend(text.split_whitespace());
+    }
+}
+
 /// Split a data line into fields **keeping empty fields**.
 ///
 /// CalculiX reads its data lines positionally (`splitline` fills
